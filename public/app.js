@@ -130,10 +130,18 @@ function loop(time){
     }else drawDemo(time);
     fx.drawImage(canvas,0,0,320,180);const img=fx.getImageData(0,0,320,180);result=tracker.update(img.data,time);
     if($('mask').checked){ctx.fillStyle='#65e8c035';for(let j=0;j<180;j+=2)for(let i=0;i<320;i+=2)if(result.mask[j*320+i])ctx.fillRect(i*2,j*2,4,4);}
-    for(const p of result.points){const x=p.x*2,y=p.y*2;if($('trails').checked&&p.trail.length){ctx.strokeStyle='#65ffbfa0';ctx.lineWidth=1.05;ctx.beginPath();ctx.moveTo(p.trail[0].x*2,p.trail[0].y*2);for(const q of p.trail)ctx.lineTo(q.x*2,q.y*2);ctx.lineTo(x,y);ctx.stroke();}ctx.fillStyle=p.age>1?'#77ffc3':'#d6f7a6';ctx.beginPath();ctx.arc(x,y,1.8,0,Math.PI*2);ctx.fill();}
+    for(const p of result.points){
+      const x=p.x*2,y=p.y*2;
+      if(p.held){ctx.strokeStyle='#ffcb79';ctx.lineWidth=1.1;ctx.beginPath();ctx.arc(x,y,2.1,0,Math.PI*2);ctx.stroke();continue;}
+      if($('trails').checked&&p.trail.length){ctx.strokeStyle='#65ffbfa0';ctx.lineWidth=1.05;ctx.beginPath();let drawing=false;
+        for(const q of [...p.trail,p]){if(!result.mask[q.y*320+q.x]){drawing=false;continue;}if(!drawing){ctx.moveTo(q.x*2,q.y*2);drawing=true;}else ctx.lineTo(q.x*2,q.y*2);}
+        ctx.stroke();
+      }
+      ctx.fillStyle=p.age>1?'#77ffc3':'#d6f7a6';ctx.beginPath();ctx.arc(x,y,1.8,0,Math.PI*2);ctx.fill();
+    }
     if($('regions').checked){ctx.font='bold 10px system-ui';ctx.lineWidth=1.2;for(const [i,r] of result.regions.entries()){const color=r.appearance==='Darker'?'#ffcd8b':'#c3e8ff';ctx.strokeStyle=color;ctx.setLineDash([4,4]);ctx.strokeRect(r.x*2,r.y*2,r.w*2,r.h*2);ctx.setLineDash([]);const label='R'+(i+1)+' · '+r.appearance.toUpperCase();ctx.fillStyle='#0a1524ce';ctx.fillRect(r.x*2,Math.max(0,r.y*2-15),ctx.measureText(label).width+8,15);ctx.fillStyle=color;ctx.fillText(label,r.x*2+4,Math.max(11,r.y*2-4));}}
-    const m=result.motion;set('trackBadge',result.points.length+' active / '+result.lockedCount+' locked');set('pointCount',result.matched+' / '+result.lockedCount);set('pixelSpeed',fmt(m?.speed,' px/s',1));set('imageDirection',imageDirection(m));set('agreement',fmt(m?m.agreement*100:null,'%'));set('coverageBadge','CLOUD-LIKE AREA '+fmt(result.coverage,'%'));const seconds=Math.floor(result.lockAge);set('tick',result.generation?'LOCK '+result.generation+' · '+Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0'):'AWAITING CLOUDS');
-    if(mode==='camera'){set('cameraStatus',result.validSky?result.reason+' · '+result.lockedCount+' locked identities; '+result.points.length+' currently visible. '+(result.generation?'Points retained until a sustained cloud-scene change. ':'Waiting for suitable cloud features. ')+'Keep the camera still.':result.reason+' — tracking paused. Point at the daytime sky. For fully grey sky use Overcast sky only.');}
+    const m=result.motion;set('trackBadge',result.activeCount+' tracked · '+result.heldCount+' held / '+result.lockedCount);set('pointCount',result.matched+' / '+result.lockedCount);set('pixelSpeed',fmt(m?.speed,' px/s',1));set('imageDirection',imageDirection(m));set('agreement',fmt(m?m.agreement*100:null,'%'));set('coverageBadge','CLOUD-LIKE AREA '+fmt(result.coverage,'%'));const seconds=Math.floor(result.lockAge);set('tick',result.generation?'LOCK '+result.generation+' · '+Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0'):'AWAITING CLOUDS');
+    if(mode==='camera'){set('cameraStatus',result.validSky?result.reason+' · '+result.lockedCount+' locked identities; '+result.activeCount+' tracked and '+result.heldCount+' held on cloud evidence. Green points are tracked; amber points are temporarily unconfirmed and excluded from motion. Keep the camera still.':result.reason+' — tracking paused. Point at the daytime sky. For fully grey sky use Overcast sky only.');}
     renderRain();drawMap();if(time-lastLog>10000){lastLog=time;addLog(mode);}
   }
   raf=requestAnimationFrame(loop);

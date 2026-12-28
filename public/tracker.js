@@ -7,16 +7,16 @@ export function analyzeFrame(image,w,h,mode='strict'){
   for(let i=0;i<g.length;i++){
     const r=image[i*4],gg=image[i*4+1],b=image[i*4+2],max=Math.max(r,gg,b),min=Math.min(r,gg,b),l=.299*r+.587*gg+.114*b;
     g[i]=l;if(l>45)usable++;
-    const skyBlue=b>=75&&l>55&&b-r>=17&&gg-r>=7&&b>=gg-6&&(b-r)/Math.max(b,1)>.14;
+    const skyBlue=b>=75&&l>55&&b-r>=10&&gg-r>=4&&b>=gg-6&&(b-r)/Math.max(b,1)>.06;
     if(skyBlue){blue[i]=1;blueCount++;}
-    const neutral=(max-min)/Math.max(max,1)<.23;
-    const coolOrNeutral=r<=gg+12&&r<=b+15;
+    const neutral=(max-min)/Math.max(max,1)<(mode==='overcast'?.21:.18);
+    const coolOrNeutral=r<=gg+12&&r<=b+15&&b-r<=Math.max(11,b*.065);
     if(!skyBlue&&neutral&&coolOrNeutral&&l>(mode==='overcast'?62:92)){candidate[i]=1;neutralCount++;}
   }
   const blueFraction=blueCount/g.length,lit=usable/g.length,neutralFraction=neutralCount/g.length;
   const overcast=mode==='overcast'&&neutralFraction>=.45&&lit>.65;
   const valid=lit>.60&&(blueFraction>=.035||overcast);
-  if(!valid)return {gray:g,mask:cloud,coverage:null,brightness:null,skyEvidence:blueFraction,validSky:false,reason:lit<=.60?'Insufficient daylight':mode==='overcast'?'Not enough neutral sky-like area':'Not enough visible blue sky'};
+  if(!valid)return {gray:g,mask:cloud,candidate,blue,coverage:null,brightness:null,skyEvidence:blueFraction,validSky:false,reason:lit<=.60?'Insufficient daylight':mode==='overcast'?'Not enough neutral sky-like area':'Not enough visible blue sky'};
   // Require cloud-sized connected regions, not individual grey/white pixels.
   const step=Math.max(2,Math.floor(Math.min(w,h)/36)),cols=Math.ceil(w/step),rows=Math.ceil(h/step),total=cols*rows;
   const classes=new Uint8Array(total),seen=new Uint8Array(total),accepted=new Uint8Array(total);
@@ -54,7 +54,26 @@ export function analyzeFrame(image,w,h,mode='strict'){
     const i=y*w+x;const cell=Math.floor(y/step)*cols+Math.floor(x/step);
     if(candidate[i]&&accepted[cell]){cloud[i]=1;cover++;bright+=g[i];}
   }
-  return {gray:g,mask:cloud,coverage:100*cover/g.length,brightness:cover?bright/cover:null,skyEvidence:blueFraction,validSky:true,reason:overcast?'Manual overcast sky mode':cover?'Sky-supported cloud regions':'Sky detected; no confirmed cloud regions'};
+  return {gray:g,mask:cloud,candidate,blue,coverage:100*cover/g.length,brightness:cover?bright/cover:null,skyEvidence:blueFraction,validSky:true,reason:overcast?'Manual overcast sky mode':cover?'Sky-supported cloud regions':'Sky detected; no confirmed cloud regions'};
+}
+// Keep short-lived regional segmentation evidence, but NEVER carry it onto a currently blue pixel.
+// A core pixel must be surrounded by cloud-like color to avoid flicker at cloud edges.
+export function stabilizeMask(frame,history,w,h){
+  const next=new Uint8Array(w*h),stable=new Uint8Array(w*h),core=new Uint8Array(w*h);let cover=0,bright=0;
+  const briefSkyContext=frame.validSky||((frame.skyEvidence||0)>=.01&&history?.some(v=>v>0));
+  if(briefSkyContext){
+    for(let i=0;i<stable.length;i++){
+      if(!frame.candidate[i]||frame.blue[i])continue;
+      next[i]=frame.mask[i]?12:Math.max(0,(history?.[i]||0)-1);
+      if(next[i]){stable[i]=1;cover++;bright+=frame.gray[i];}
+    }
+    for(let y=2;y<h-2;y++)for(let x=2;x<w-2;x++){
+      const i=y*w+x;if(!stable[i])continue;let support=0,blueHits=0;
+      for(let j=-1;j<=1;j++)for(let k=-1;k<=1;k++){const a=i+j*w+k;support+=stable[a];blueHits+=frame.blue[a];}
+      if(support>=8&&blueHits===0)core[i]=1;
+    }
+  }
+  return {...frame,mask:stable,core,history:next,validSky:briefSkyContext,reason:frame.validSky?frame.reason:briefSkyContext?'Temporarily retaining cloud context':frame.reason,coverage:briefSkyContext?100*cover/(w*h):null,brightness:cover?bright/cover:null};
 }
 // Coarse connected components of cloud-like pixels. These regions are not validated cloud identities.
 export function cloudRegions(frame,w,h){
@@ -79,36 +98,43 @@ function feature(g,w,x,y){
   return (a+b-Math.sqrt((a-b)**2+4*c*c))/2;
 }
 function seeds(frame,w,h,points,limit){
-  const result=[...points];const cell=4;let candidates=[];
+  const result=[...points];const cell=3;let candidates=[];
   for(let y=9;y<h-9;y+=cell)for(let x=9;x<w-9;x+=cell){
-    let best=null,score=11;
+    let best=null,score=9;
     for(let j=0;j<cell&&y+j<h-9;j+=2)for(let i=0;i<cell&&x+i<w-9;i+=2){
       const xx=x+i,yy=y+j,k=yy*w+xx;
-      if(!frame.mask[k])continue;
+      if(!(frame.core||frame.mask)[k])continue;
       const s=feature(frame.gray,w,xx,yy);if(s>score){score=s;best={x:xx,y:yy,trail:[],age:0};}
     }
     if(best)candidates.push({score,p:best});
   }
   candidates.sort((a,b)=>b.score-a.score);
-  for(const {p} of candidates){if(result.length>=limit)break;if(!result.some(q=>(q.x-p.x)**2+(q.y-p.y)**2<10))result.push(p);}
+  for(const {p} of candidates){if(result.length>=limit)break;if(!result.some(q=>(q.x-p.x)**2+(q.y-p.y)**2<7))result.push(p);}
   return result;
 }
-function error(a,b,w,x,y,u,v){
-  let diff=0,meanA=0,meanB=0;
-  for(let j=-3;j<=3;j+=2)for(let i=-3;i<=3;i+=2){meanA+=a[(y+j)*w+x+i];meanB+=b[(v+j)*w+u+i];}
-  const offset=(meanA-meanB)/16;
-  for(let j=-3;j<=3;j+=2)for(let i=-3;i<=3;i+=2)diff+=Math.abs(a[(y+j)*w+x+i]-b[(v+j)*w+u+i]-offset);
-  return diff/16+Math.abs(offset)*.12;
+// A wider normalized patch is less sensitive to tiny noisy textures and exposure changes.
+function patchAt(g,w,x,y){const values=[];for(let j=-4;j<=4;j+=2)for(let i=-4;i<=4;i+=2)values.push(g[(y+j)*w+x+i]);return values;}
+function meanPatch(p){let n=0;for(const x of p)n+=x;return n/p.length;}
+function patchCost(p,mean,b,w,x,y){
+  let sum=0,k=0;for(let j=-4;j<=4;j+=2)for(let i=-4;i<=4;i+=2)sum+=b[(y+j)*w+x+i];
+  const offset=mean-sum/25;let d=0;
+  for(let j=-4;j<=4;j+=2)for(let i=-4;i<=4;i+=2)d+=Math.abs(p[k++]-b[(y+j)*w+x+i]-offset);
+  return d/25+Math.abs(offset)*.09;
 }
-function match(a,b,w,h,x,y,radius){
-  const cx=Math.round(x),cy=Math.round(y);let best=Infinity,bx=cx,by=cy;
-  if(cx<4||cy<4||cx>=w-4||cy>=h-4)return null;
-  for(let dy=-radius;dy<=radius;dy++)for(let dx=-radius;dx<=radius;dx++){
-    const u=cx+dx,v=cy+dy;if(u<4||v<4||u>=w-4||v>=h-4)continue;
-    const cost=error(a,b,w,cx,cy,u,v)+.025*Math.hypot(dx,dy);if(cost<best){best=cost;bx=u;by=v;}
-  }
-  if(best>16)return null;
-  return {x:bx,y:by,cost:best};
+function searchPatch(p,gray,core,w,h,cx,cy,radius,maxCost=18){
+  if(!p||!Number.isFinite(cx)||!Number.isFinite(cy))return null;
+  cx=Math.round(cx);cy=Math.round(cy);const mean=meanPatch(p);let best=Infinity,bx=cx,by=cy;
+  const visit=(x,y)=>{if(x<5||y<5||x>=w-5||y>=h-5||(core&&!core[y*w+x]))return;const cost=patchCost(p,mean,gray,w,x,y)+.075*Math.hypot(x-cx,y-cy);if(cost<best){best=cost;bx=x;by=y;}};
+  visit(cx,cy);
+  // Coarse pass then local refinement: wider search without excessive CPU.
+  for(let dy=-radius;dy<=radius;dy+=2)for(let dx=-radius;dx<=radius;dx+=2)visit(cx+dx,cy+dy);
+  const sx=bx,sy=by;
+  for(let j=-2;j<=2;j++)for(let i=-2;i<=2;i++)visit(sx+i,sy+j);
+  return best<=maxCost?{x:bx,y:by,cost:best}:null;
+}
+function match(a,b,core,w,h,x,y,dx=0,dy=0,radius=8){
+  if(x<5||y<5||x>=w-5||y>=h-5)return null;
+  return searchPatch(patchAt(a,w,x,y),b,core,w,h,x+dx,y+dy,radius,18);
 }
 export function summarize(vectors,dt){
   if(vectors.length<8||dt<=0)return null;
@@ -117,18 +143,9 @@ export function summarize(vectors,dt){
   const x=median(inliers.map(v=>v.x)),y=median(inliers.map(v=>v.y));
   return {dx,dy,x,y,speed:Math.hypot(dx,dy)/dt,dt,agreement:inliers.length/vectors.length,spread,count:vectors.length};
 }
-function patchAt(g,w,x,y){const values=[];for(let j=-3;j<=3;j+=2)for(let i=-3;i<=3;i+=2)values.push(g[(y+j)*w+x+i]);return values;}
-function templateMatch(p,frame,w,h,radius){
+function templateMatch(p,frame,w,h,dx,dy,radius){
   if(!p.patch)return null;
-  let best=Infinity,second=Infinity,q=null;
-  const mean=p.patch.reduce((a,b)=>a+b,0)/p.patch.length;
-  for(let dy=-radius;dy<=radius;dy++)for(let dx=-radius;dx<=radius;dx++){
-    const x=p.x+dx,y=p.y+dy;if(x<4||y<4||x>=w-4||y>=h-4||!frame.mask[y*w+x])continue;
-    const patch=patchAt(frame.gray,w,x,y);const offset=mean-patch.reduce((a,b)=>a+b,0)/patch.length;
-    const cost=patch.reduce((n,v,i)=>n+Math.abs(p.patch[i]-v-offset),0)/patch.length+Math.abs(offset)*.12+.05*Math.hypot(dx,dy);
-    if(cost<best){second=best;best=cost;q={x,y};}else if(cost<second)second=cost;
-  }
-  return best<10&&((second-best)>.15||best<1.5)?q:null;
+  return searchPatch(p.patch,frame.gray,frame.core,w,h,p.x+dx,p.y+dy,radius,13);
 }
 function maskChange(reference,frame,w,h,dx,dy){
   if(!reference)return 0;let union=0,different=0;
@@ -142,54 +159,71 @@ function maskChange(reference,frame,w,h,dx,dy){
 export class SkyTracker{
   constructor(w=320,h=180,limit=MAX_POINTS){this.w=w;this.h=h;this.limit=limit;this.mode='strict';this.reset();}
   setMode(mode){this.mode=mode==='overcast'?'overcast':'strict';this.reset();}
-  reset(){this.prev=null;this.points=[];this.tracks=[];this.time=0;this.frames=0;this.lockTime=null;this.reference=null;this.driftX=0;this.driftY=0;this.changeSince=null;this.generation=0;this.nextID=1;}
+  reset(){this.prev=null;this.points=[];this.tracks=[];this.time=0;this.frames=0;this.lockTime=null;this.reference=null;this.driftX=0;this.driftY=0;this.changeSince=null;this.generation=0;this.nextID=1;this.maskHistory=null;this.velocity={x:0,y:0};}
   lock(frame,time,keep=[]){
-    // Retain every valid surviving identity; only fill unused slots on first lock or a sustained scene change.
     const all=seeds(frame,this.w,this.h,keep,this.limit);
-    this.tracks=all.map(p=>p.id?p:{...p,id:this.nextID++,lastSeen:time,patch:patchAt(frame.gray,this.w,p.x,p.y),active:true});
-    this.points=this.tracks.filter(p=>p.active);
+    this.tracks=all.map(p=>p.id?p:{...p,id:this.nextID++,lastSeen:time,patch:patchAt(frame.gray,this.w,p.x,p.y),active:true,held:false,visible:true});
+    this.points=this.tracks.filter(p=>p.visible);
     this.lockTime=time;this.reference=frame.mask.slice();this.driftX=0;this.driftY=0;this.changeSince=null;this.generation++;
   }
   update(rgba,time){
-    const w=this.w,h=this.h,frame=analyzeFrame(rgba,w,h,this.mode);let vectors=[];
-    const dt=(time-this.time)/1000;
+    const w=this.w,h=this.h,raw=analyzeFrame(rgba,w,h,this.mode),frame=stabilizeMask(raw,this.maskHistory,w,h);this.maskHistory=frame.history;
+    let vectors=[];const dt=(time-this.time)/1000,used=new Set();
+    const eligible=(x,y)=>x>=5&&x<w-5&&y>=5&&y<h-5&&frame.core[y*w+x]&&!frame.blue[y*w+x]&&!used.has(y*w+x);
+    // Predict only a small local step from CONSISTENT measured motion. Held points never inform it.
+    const px=dt>0&&dt<2.5?Math.round(clamp(this.velocity.x*dt,-5,5)):0;
+    const py=dt>0&&dt<2.5?Math.round(clamp(this.velocity.y*dt,-5,5)):0;
     if(this.prev&&dt>0&&dt<2.5&&this.tracks.length){
       for(const p of this.tracks){
-        let q=null,wasActive=p.active;
-        if(wasActive){
-          q=match(this.prev.gray,frame.gray,w,h,p.x,p.y,5);
-          if(q){const rev=match(frame.gray,this.prev.gray,w,h,q.x,q.y,5);
-            if(!rev||Math.hypot(rev.x-p.x,rev.y-p.y)>1.5||!frame.mask[q.y*w+q.x]||Math.hypot(q.x-p.x,q.y-p.y)>=7)q=null;}
+        let q=null,wasActive=p.active,verifiedFlow=false;
+        if(wasActive&&frame.validSky){
+          q=match(this.prev.gray,frame.gray,frame.core,w,h,p.x,p.y,px,py,8);
+          if(q){
+            const rev=match(frame.gray,this.prev.gray,this.prev.core,w,h,q.x,q.y,-px,-py,8);
+            if(!rev||Math.hypot(rev.x-p.x,rev.y-p.y)>2.5||!eligible(q.x,q.y)||Math.hypot(q.x-p.x,q.y-p.y)>12)q=null;else verifiedFlow=true;
+          }
         }
-        // A temporarily hidden or low-confidence feature gets a few seconds to reacquire the SAME identity.
-        if(!q&&frame.validSky&&time-p.lastSeen<=4000)q=templateMatch(p,frame,w,h,Math.min(10,5+Math.floor((time-p.lastSeen)/600)));
+        // Reacquire the very same feature template, not a random replacement dot.
+        if(!q&&frame.validSky&&time-p.lastSeen<=30000){q=templateMatch(p,frame,w,h,px,py,wasActive?7:10);if(q&&(!eligible(q.x,q.y)||Math.hypot(q.x-p.x,q.y-p.y)>10||(wasActive&&q.cost>9)))q=null;}
         if(q){
           const dx=q.x-p.x,dy=q.y-p.y;
-          if(wasActive&&p.age>=1)vectors.push({dx,dy,x:q.x,y:q.y});
+          if(verifiedFlow&&wasActive&&p.age>=1)vectors.push({dx,dy,x:q.x,y:q.y});
           p.trail=wasActive?[...p.trail,{x:p.x,y:p.y}].slice(-18):[];
-          p.x=q.x;p.y=q.y;p.age++;p.active=true;p.lastSeen=time;
-          p.patch=patchAt(frame.gray,w,q.x,q.y);
-        }else p.active=false;
+          p.x=q.x;p.y=q.y;p.age++;p.active=true;p.held=false;p.visible=true;p.lastSeen=time;
+          const fresh=patchAt(frame.gray,w,q.x,q.y);p.patch=p.patch?p.patch.map((v,i)=>.35*v+.65*fresh[i]):fresh;
+          used.add(q.y*w+q.x);
+        }else{
+          // Do not blink off at every failed patch match. Hold the same identity as an explicitly
+          // unconfirmed point while current cloud evidence still exists at its last supported position.
+          p.active=false;p.held=false;p.visible=false;
+          let hx=p.x,hy=p.y;
+          if(!eligible(hx,hy)&&eligible(p.x+px,p.y+py)){hx=p.x+px;hy=p.y+py;}
+          if(eligible(hx,hy)){
+            p.x=hx;p.y=hy;p.visible=true;p.held=true;used.add(hy*w+hx);
+          }
+        }
       }
     }else if(this.prev&&this.tracks.length){
-      for(const p of this.tracks)p.active=false;
+      for(const p of this.tracks){p.active=false;p.held=Boolean(eligible(p.x,p.y));p.visible=p.held;if(p.visible)used.add(p.y*w+p.x);}
     }
     const motion=summarize(vectors,dt);
-    if(motion&&motion.agreement>=.6){this.driftX+=motion.dx;this.driftY+=motion.dy;}
-    this.points=this.tracks.filter(p=>p.active);
+    if(motion&&motion.agreement>=.6){this.driftX+=motion.dx;this.driftY+=motion.dy;this.velocity.x=.65*this.velocity.x+.35*motion.dx/dt;this.velocity.y=.65*this.velocity.y+.35*motion.dy/dt;}
+    else{this.velocity.x*=.8;this.velocity.y*=.8;}
+    this.points=this.tracks.filter(p=>p.visible);
     const changed=maskChange(this.reference,frame,w,h,this.driftX,this.driftY);
     const retention=this.tracks.length?this.points.length/this.tracks.length:0;
-    // Do not change the point cohort just because a feature is lost or time passes.
-    // Re-lock only if the cloud mask has changed substantially for at least 5 seconds AND tracks were lost.
     if(frame.validSky&&frame.coverage>0){
-      if(this.generation===0){this.lock(frame,time);}
-      else if(this.tracks.length===0&&time-this.lockTime>5000){this.lock(frame,time);}
-      else if(changed>=.42&&retention<.78&&time-this.lockTime>10000){
+      if(this.generation===0&&frame.core.some(Boolean)){this.lock(frame,time);}
+      else if(this.tracks.length===0&&time-this.lockTime>5000&&frame.core.some(Boolean)){this.lock(frame,time);}
+      // The scene must really change and a substantial fraction of the existing dots must be unsupported.
+      // Held cloud-supported dots remain part of the current identity cohort.
+      else if(changed>=.50&&retention<.65&&time-this.lockTime>20000){
         if(this.changeSince===null)this.changeSince=time;
-        if(time-this.changeSince>=5000)this.lock(frame,time,this.points);
+        if(time-this.changeSince>=10000)this.lock(frame,time,this.points);
       }else this.changeSince=null;
     }else this.changeSince=null;
     this.frames++;this.prev=frame;this.time=time;
-    return {points:this.points,matched:vectors.length,coverage:frame.coverage,brightness:frame.brightness,mask:frame.mask,skyEvidence:frame.skyEvidence,validSky:frame.validSky,reason:frame.reason,regions:cloudRegions(frame,w,h),motion,lockedCount:this.tracks.length,generation:this.generation,lockAge:this.lockTime===null?0:(time-this.lockTime)/1000,changed,retention};
+    const heldCount=this.points.filter(p=>p.held).length,activeCount=this.points.length-heldCount;
+    return {points:this.points,matched:vectors.length,coverage:frame.coverage,brightness:frame.brightness,mask:frame.mask,core:frame.core,blue:frame.blue,skyEvidence:frame.skyEvidence,validSky:frame.validSky,reason:frame.reason,regions:cloudRegions(frame,w,h),motion,lockedCount:this.tracks.length,generation:this.generation,lockAge:this.lockTime===null?0:(time-this.lockTime)/1000,changed,retention,heldCount,activeCount};
   }
 }
