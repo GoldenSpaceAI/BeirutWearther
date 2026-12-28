@@ -8,10 +8,10 @@ function codeGen(){return Array.from({length:8},()=>alphabet[randomInt(alphabet.
 function out(res,status,data){res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(data===undefined?undefined:JSON.stringify(data));}
 async function body(req,limit=MAX_BODY){let bytes=0,parts=[];if(Number(req.headers['content-length']||0)>limit)throw Object.assign(Error('Payload too large'),{status:413});for await(const chunk of req){bytes+=chunk.length;if(bytes>limit)throw Object.assign(Error('Payload too large'),{status:413});parts.push(chunk);}try{return JSON.parse(Buffer.concat(parts).toString('utf8')||'{}');}catch{throw Object.assign(Error('Invalid JSON'),{status:400});}}
 function point(x,y){return Number.isInteger(x)&&Number.isInteger(y)&&x>=0&&x<320&&y>=0&&y<180}
-function sanitizeFrame(data){
+export function sanitizeFrame(data){
   if(typeof data?.jpeg!=='string'||data.jpeg.length>145000||data.jpeg.length<100||!/^[A-Za-z0-9+/]+={0,2}$/.test(data.jpeg))throw Object.assign(Error('Invalid camera JPEG'),{status:400});
   const b=Buffer.from(data.jpeg,'base64');if(b[0]!==255||b[1]!==216||b[b.length-2]!==255||b[b.length-1]!==217)throw Object.assign(Error('Invalid camera JPEG'),{status:400});
-  const p=Array.isArray(data.points)?data.points.slice(0,400).filter(p=>Array.isArray(p)&&point(p[0],p[1])).map(p=>[p[0],p[1],p[2]===1?1:0,(Array.isArray(p[3])?p[3].slice(-8):[]).filter(q=>Array.isArray(q)&&point(q[0],q[1])).map(q=>[q[0],q[1]])]):[];
+  const p=Array.isArray(data.points)?data.points.slice(0,400).filter(p=>Array.isArray(p)&&point(p[0],p[1])).map(p=>[p[0],p[1],p[2]===1?1:0,(Array.isArray(p[3])?p[3].slice(-8):[]).filter(q=>Array.isArray(q)&&point(q[0],q[1])).map(q=>[q[0],q[1]]),Number.isSafeInteger(p[4])&&p[4]>0?p[4]:null]):[];
   const regions=Array.isArray(data.regions)?data.regions.slice(0,6).filter(r=>Array.isArray(r)&&point(r[0],r[1])&&Number.isInteger(r[2])&&Number.isInteger(r[3])&&r[2]>0&&r[3]>0).map(r=>[r[0],r[1],clamp(r[2],0,320-r[0]),clamp(r[3],0,180-r[1]),['Darker','Mixed','Bright'].includes(r[4])?r[4]:'Mixed']):[];
   const n=(v,min,max)=>Number.isFinite(v)?clamp(v,min,max):null;
   return {jpeg:data.jpeg,points:p,regions,source:data.source==='simulation'?'simulation':'camera',matched:n(data.matched,0,400),locked:n(data.locked,0,400),held:n(data.held,0,400),coverage:n(data.coverage,0,100),speed:n(data.speed,0,1000),agreement:n(data.agreement,0,100),lowLight:data.lowLight===true,received:Date.now()};

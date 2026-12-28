@@ -4,6 +4,9 @@ export function median(a){if(!a.length)return null;const b=[...a].sort((x,y)=>x-
 export function analyzeFrame(image,w,h,mode='strict'){
   const g=new Uint8Array(w*h),candidate=new Uint8Array(w*h),blue=new Uint8Array(w*h),cloud=new Uint8Array(w*h);
   let usable=0,blueCount=0,neutralCount=0;
+  let blueRefL=0,blueRefS=0,blueRefN=0;
+  if(mode==='strict'){for(let i=0;i<image.length;i+=48){const r=image[i],g=image[i+1],b=image[i+2];if(b>70&&b-r>b*.26&&g>r+6&&b>=g-6){blueRefL+=.299*r+.587*g+.114*b;blueRefS+=(b-r)/b;blueRefN++;}}}
+  const refReliable=blueRefN>image.length/48*.05;if(blueRefN){blueRefL/=blueRefN;blueRefS/=blueRefN;}
   let nightThreshold=0,nightValid=false;
   if(mode==='night'){
     const hist=new Uint32Array(256);let count=0;for(let i=0;i<image.length;i+=16){hist[Math.round(.299*image[i]+.587*image[i+1]+.114*image[i+2])]++;count++;}
@@ -13,16 +16,17 @@ export function analyzeFrame(image,w,h,mode='strict'){
   for(let i=0;i<g.length;i++){
     const r=image[i*4],gg=image[i*4+1],b=image[i*4+2],max=Math.max(r,gg,b),min=Math.min(r,gg,b),l=.299*r+.587*gg+.114*b;
     g[i]=l;if(l>45)usable++;
-    const skyBlue=b>=75&&l>55&&b-r>=10&&gg-r>=4&&b>=gg-6&&(b-r)/Math.max(b,1)>.06;
+    const faint=mode==='strict'&&refReliable&&l>Math.max(112,blueRefL+18)&&(max-min)/Math.max(max,1)<Math.min(.27,blueRefS*.52)&&b>=r-5&&r<=gg+12;
+    const skyBlue=!faint&&b>=75&&l>55&&b-r>=10&&gg-r>=4&&b>=gg-6&&(b-r)/Math.max(b,1)>.06;
     if(skyBlue){blue[i]=1;blueCount++;}
     const neutral=(max-min)/Math.max(max,1)<(mode==='night'?.23:mode==='overcast'?.21:.18);
     const coolOrNeutral=r<=gg+12&&r<=b+15&&b-r<=Math.max(11,b*.065);
-    if(!skyBlue&&neutral&&coolOrNeutral&&l>(mode==='night'?nightThreshold:mode==='overcast'?62:92)){candidate[i]=1;neutralCount++;}
+    if(!skyBlue&&(faint||neutral&&coolOrNeutral)&&l>(mode==='night'?nightThreshold:mode==='overcast'?62:92)){candidate[i]=1;neutralCount++;}
   }
   const blueFraction=blueCount/g.length,lit=usable/g.length,neutralFraction=neutralCount/g.length;
   const overcast=mode==='overcast'&&neutralFraction>=.45&&lit>.65;
   const night=mode==='night'&&nightValid&&neutralFraction>=.012;const valid=night||(lit>.60&&(blueFraction>=.035||overcast));
-  if(!valid)return {gray:g,mask:cloud,candidate,blue,coverage:null,brightness:null,skyEvidence:blueFraction,validSky:false,reason:mode==='night'?'Insufficient night-sky contrast':lit<=.60?'Insufficient daylight':mode==='overcast'?'Not enough neutral sky-like area':'Not enough visible blue sky'};
+  if(!valid)return {mode,gray:g,mask:cloud,candidate,blue,coverage:null,brightness:null,skyEvidence:blueFraction,validSky:false,reason:mode==='night'?'Insufficient night-sky contrast':lit<=.60?'Insufficient daylight':mode==='overcast'?'Not enough neutral sky-like area':'Not enough visible blue sky'};
   // Require cloud-sized connected regions, not individual grey/white pixels.
   const step=Math.max(2,Math.floor(Math.min(w,h)/36)),cols=Math.ceil(w/step),rows=Math.ceil(h/step),total=cols*rows;
   const classes=new Uint8Array(total),seen=new Uint8Array(total),accepted=new Uint8Array(total);
@@ -31,6 +35,15 @@ export function analyzeFrame(image,w,h,mode='strict'){
     for(let y=cy*step;y<Math.min(h,(cy+1)*step);y++)for(let x=cx*step;x<Math.min(w,(cx+1)*step);x++){const i=y*w+x;nc+=candidate[i];nb+=blue[i];n++;}
     if(nc/n>=.55)classes[cy*cols+cx]=1;else if(nb/n>=.40)classes[cy*cols+cx]=2;
   }
+  const skyConnected=new Uint8Array(total),skyQueue=[];
+  if(mode==='strict'){
+    // A visible sky component must connect to the upper image boundary; isolated blue objects do not support clouds.
+    const add=i=>{if(i>=0&&i<total&&!skyConnected[i]&&classes[i]!==0){skyConnected[i]=1;skyQueue.push(i);}};
+    for(let x=0;x<cols;x++)add(x);
+    for(let y=0;y<Math.ceil(rows*.28);y++){add(y*cols);add(y*cols+cols-1);}
+    for(let j=0;j<skyQueue.length;j++){const i=skyQueue[j],x=i%cols,y=Math.floor(i/cols);if(x>0)add(i-1);if(x<cols-1)add(i+1);if(y>0)add(i-cols);if(y<rows-1)add(i+cols);}
+  }else skyConnected.fill(1);
+  const rejected=new Uint8Array(total);
   for(let k=0;k<total;k++){
     if(classes[k]!==1||seen[k])continue;
     const queue=[k];seen[k]=1;
@@ -43,30 +56,38 @@ export function analyzeFrame(image,w,h,mode='strict'){
         const [nx,ny]=neighbors[d];
         if(nx<0||nx>=cols||ny<0||ny>=rows)continue;
         const p=ny*cols+nx;
-        if(classes[p]===1){if(!seen[p]){seen[p]=1;queue.push(p);}}else{perimeter++;if(classes[p]===2){skyEdges++;sides|=1<<d;}else otherEdges++;}
+        if(classes[p]===1){if(!seen[p]){seen[p]=1;queue.push(p);}}else{perimeter++;if(classes[p]===2&&skyConnected[p]){skyEdges++;sides|=1<<d;}else otherEdges++;}
       }
     }
     const size=queue.length,rectangularity=size/((maxX-minX+1)*(maxY-minY+1)),touchesBottom=maxY===rows-1;
     const skySides=[1,2,4,8].filter(n=>sides&n).length;
     // Auto rejects ambiguous areas and straight-edged, bottom-connected structures.
-    const likelyStructure=rectangularity>.84&&size<total*.70&&(touchesBottom||size>total*.025);
-    const surrounded=skyEdges>=3&&skyEdges/Math.max(1,perimeter)>=.38&&skySides>=2;
+    const horizontal=new Map(),vertical=new Map();
+    for(const i of queue){const x=i%cols,y=Math.floor(i/cols);
+      if(y===0||classes[i-cols]!==1)horizontal.set(y,(horizontal.get(y)||0)+1);
+      if(x===0||classes[i-1]!==1)vertical.set(x,(vertical.get(x)||0)+1);
+    }
+    const straightH=Math.max(0,...horizontal.values())/Math.max(1,maxX-minX+1),straightV=Math.max(0,...vertical.values())/Math.max(1,maxY-minY+1);
+    const hardGeometry=rectangularity>.72&&straightH>.72&&straightV>.72;
+    const likelyStructure=(rectangularity>.84&&size<total*.70&&(touchesBottom||size>total*.025))||(mode==='strict'&&(touchesBottom||hardGeometry||!queue.some(i=>skyConnected[i])));
+    const surrounded=skyEdges>=4&&skyEdges/Math.max(1,perimeter)>=.46&&skySides>=2;
     const broadOvercast=overcast&&(size>=total*.06),nightRegion=night&&size>=total*.012&&!likelyStructure;
-    if(size<Math.max(3,Math.floor(total*.002))||(!broadOvercast&&!nightRegion&&(!surrounded||likelyStructure)))continue;
+    if(size<Math.max(3,Math.floor(total*.002))||(!broadOvercast&&!nightRegion&&(!surrounded||likelyStructure))){if(mode==='strict')for(const i of queue)rejected[i]=1;continue;}
     for(const i of queue)accepted[i]=1;
   }
   let cover=0,bright=0;
   for(let y=0;y<h;y++)for(let x=0;x<w;x++){
     const i=y*w+x;const cell=Math.floor(y/step)*cols+Math.floor(x/step);
+    if(mode==='strict'&&(rejected[cell]||!skyConnected[cell]))candidate[i]=0;
     if(candidate[i]&&accepted[cell]){cloud[i]=1;cover++;bright+=g[i];}
   }
-  return {gray:g,mask:cloud,candidate,blue,coverage:100*cover/g.length,brightness:cover?bright/cover:null,skyEvidence:blueFraction,validSky:true,reason:night?'Night sky · illuminated cloud-like regions':overcast?'Manual overcast sky mode':cover?'Sky-supported cloud regions':'Sky detected; no confirmed cloud regions'};
+  return {mode,gray:g,mask:cloud,candidate,blue,coverage:100*cover/g.length,brightness:cover?bright/cover:null,skyEvidence:blueFraction,validSky:true,reason:night?'Night sky · illuminated cloud-like regions':overcast?'Manual overcast sky mode':cover?'Sky-supported cloud regions':'Sky detected; no confirmed cloud regions'};
 }
 // Keep short-lived regional segmentation evidence, but NEVER carry it onto a currently blue pixel.
 // A core pixel must be surrounded by cloud-like color to avoid flicker at cloud edges.
 export function stabilizeMask(frame,history,w,h){
   const next=new Uint8Array(w*h),stable=new Uint8Array(w*h),core=new Uint8Array(w*h);let cover=0,bright=0;
-  const briefSkyContext=frame.validSky||((frame.skyEvidence||0)>=.01&&history?.some(v=>v>0));
+  const briefSkyContext=frame.validSky||(frame.mode!=='strict'&&(frame.skyEvidence||0)>=.01&&history?.some(v=>v>0));
   if(briefSkyContext){
     for(let i=0;i<stable.length;i++){
       if(!frame.candidate[i]||frame.blue[i])continue;
@@ -165,15 +186,18 @@ function maskChange(reference,frame,w,h,dx,dy){
 export class SkyTracker{
   constructor(w=320,h=180,limit=MAX_POINTS){this.w=w;this.h=h;this.limit=limit;this.mode='strict';this.reset();}
   setMode(mode){this.mode=['overcast','night'].includes(mode)?mode:'strict';this.reset();}
-  reset(){this.prev=null;this.points=[];this.tracks=[];this.time=0;this.frames=0;this.lockTime=null;this.reference=null;this.driftX=0;this.driftY=0;this.changeSince=null;this.generation=0;this.nextID=1;this.maskHistory=null;this.velocity={x:0,y:0};}
+  reset(){this.prev=null;this.points=[];this.tracks=[];this.time=0;this.frames=0;this.lockTime=null;this.reference=null;this.driftX=0;this.driftY=0;this.changeSince=null;this.generation=0;this.nextID=this.nextID??1;this.maskHistory=null;this.velocity={x:0,y:0};this.lastRefill=0;this.regionHistory=[];this.regionID=this.regionID??1;}
   lock(frame,time,keep=[]){
     const all=seeds(frame,this.w,this.h,keep,this.limit);
     this.tracks=all.map(p=>p.id?p:{...p,id:this.nextID++,lastSeen:time,patch:patchAt(frame.gray,this.w,p.x,p.y),active:true,held:false,visible:true});
     this.points=this.tracks.filter(p=>p.visible);
     this.lockTime=time;this.reference=frame.mask.slice();this.driftX=0;this.driftY=0;this.changeSince=null;this.generation++;
   }
-  update(rgba,time){
-    const w=this.w,h=this.h,raw=analyzeFrame(rgba,w,h,this.mode),frame=stabilizeMask(raw,this.maskHistory,w,h);this.maskHistory=frame.history;
+  update(rgba,time,geometry=null,originalRGBA=null){
+    const w=this.w,h=this.h,raw=analyzeFrame(originalRGBA||rgba,w,h,this.mode);
+    // Segment original color, not amplified/contrast-shifted pixels; match features on enhanced intensity.
+    if(originalRGBA&&this.mode!=='night'){for(let i=0;i<raw.gray.length;i++)raw.gray[i]=.299*rgba[i*4]+.587*rgba[i*4+1]+.114*rgba[i*4+2];}
+    const frame=stabilizeMask(raw,this.maskHistory,w,h);this.maskHistory=frame.history;
     let vectors=[];const dt=(time-this.time)/1000,used=new Set();
     const eligible=(x,y)=>x>=5&&x<w-5&&y>=5&&y<h-5&&frame.core[y*w+x]&&!frame.blue[y*w+x]&&!used.has(y*w+x);
     // Predict only a small local step from CONSISTENT measured motion. Held points never inform it.
@@ -182,19 +206,22 @@ export class SkyTracker{
     if(this.prev&&dt>0&&dt<2.5&&this.tracks.length){
       for(const p of this.tracks){
         let q=null,wasActive=p.active,verifiedFlow=false;
+        const expected=geometry?.project?.(p.x,p.y)||{x:p.x,y:p.y};
+        const gx=expected.x-p.x,gy=expected.y-p.y;
+        const ex=Math.round(expected.x),ey=Math.round(expected.y);
         if(wasActive&&frame.validSky){
-          q=match(this.prev.gray,frame.gray,frame.core,w,h,p.x,p.y,px,py,8);
+          q=match(this.prev.gray,frame.gray,frame.core,w,h,p.x,p.y,gx+px,gy+py,8);
           if(q){
-            const rev=match(frame.gray,this.prev.gray,this.prev.core,w,h,q.x,q.y,-px,-py,8);
-            if(!rev||Math.hypot(rev.x-p.x,rev.y-p.y)>2.5||!eligible(q.x,q.y)||Math.hypot(q.x-p.x,q.y-p.y)>12)q=null;else verifiedFlow=true;
+            const rev=match(frame.gray,this.prev.gray,this.prev.core,w,h,q.x,q.y,-gx-px,-gy-py,8);
+            if(!rev||Math.hypot(rev.x-p.x,rev.y-p.y)>2.5||!eligible(q.x,q.y)||Math.hypot(q.x-ex,q.y-ey)>12)q=null;else verifiedFlow=true;
           }
         }
         // Reacquire the very same feature template, not a random replacement dot.
-        if(!q&&frame.validSky&&time-p.lastSeen<=30000){q=templateMatch(p,frame,w,h,px,py,wasActive?7:10);if(q&&(!eligible(q.x,q.y)||Math.hypot(q.x-p.x,q.y-p.y)>10||(wasActive&&q.cost>9)))q=null;}
+        if(!q&&frame.validSky&&time-p.lastSeen<=30000){q=templateMatch(p,frame,w,h,gx+px,gy+py,wasActive?7:10);if(q&&(!eligible(q.x,q.y)||Math.hypot(q.x-ex,q.y-ey)>10||(wasActive&&q.cost>9)))q=null;}
         if(q){
-          const dx=q.x-p.x,dy=q.y-p.y;
-          if(verifiedFlow&&wasActive&&p.age>=1)vectors.push({dx,dy,x:q.x,y:q.y});
-          p.trail=wasActive?[...p.trail,{x:p.x,y:p.y}].slice(-18):[];
+          const dx=q.x-expected.x,dy=q.y-expected.y;
+          if(verifiedFlow&&wasActive&&p.age>=1&&!geometry?.suppressMotion)vectors.push({dx,dy,x:q.x,y:q.y});
+          p.trail=wasActive&&!geometry?.changed?[...p.trail,{x:p.x,y:p.y}].slice(-18):[];
           p.x=q.x;p.y=q.y;p.age++;p.active=true;p.held=false;p.visible=true;p.lastSeen=time;
           const fresh=patchAt(frame.gray,w,q.x,q.y);p.patch=p.patch?p.patch.map((v,i)=>.35*v+.65*fresh[i]):fresh;
           used.add(q.y*w+q.x);
@@ -202,8 +229,8 @@ export class SkyTracker{
           // Do not blink off at every failed patch match. Hold the same identity as an explicitly
           // unconfirmed point while current cloud evidence still exists at its last supported position.
           p.active=false;p.held=false;p.visible=false;
-          let hx=p.x,hy=p.y;
-          if(!eligible(hx,hy)&&eligible(p.x+px,p.y+py)){hx=p.x+px;hy=p.y+py;}
+          let hx=ex,hy=ey;
+          if(!geometry?.changed&&!eligible(hx,hy)&&eligible(p.x+px,p.y+py)){hx=p.x+px;hy=p.y+py;}
           if(eligible(hx,hy)){
             p.x=hx;p.y=hy;p.visible=true;p.held=true;used.add(hy*w+hx);
           }
@@ -223,13 +250,23 @@ export class SkyTracker{
       else if(this.tracks.length===0&&time-this.lockTime>5000&&frame.core.some(Boolean)){this.lock(frame,time);}
       // The scene must really change and a substantial fraction of the existing dots must be unsupported.
       // Held cloud-supported dots remain part of the current identity cohort.
-      else if(changed>=.50&&retention<.65&&time-this.lockTime>20000){
-        if(this.changeSince===null)this.changeSince=time;
-        if(time-this.changeSince>=10000)this.lock(frame,time,this.points);
+      else if(time-this.lastRefill>5000&&!geometry?.changed){
+        this.lastRefill=time;
+        const retained=this.tracks.filter(p=>time-p.lastSeen<=30000);
+        const fresh=seeds(frame,w,h,retained,this.limit);
+        this.tracks=fresh.map(p=>p.id?p:{...p,id:this.nextID++,lastSeen:time,patch:patchAt(frame.gray,w,p.x,p.y),active:true,held:false,visible:true});
+        this.points=this.tracks.filter(p=>p.visible);
       }else this.changeSince=null;
     }else this.changeSince=null;
     this.frames++;this.prev=frame;this.time=time;
     const heldCount=this.points.filter(p=>p.held).length,activeCount=this.points.length-heldCount;
-    return {points:this.points,matched:vectors.length,coverage:frame.coverage,brightness:frame.brightness,mask:frame.mask,core:frame.core,blue:frame.blue,skyEvidence:frame.skyEvidence,validSky:frame.validSky,reason:frame.reason,regions:cloudRegions(frame,w,h),motion,lockedCount:this.tracks.length,generation:this.generation,lockAge:this.lockTime===null?0:(time-this.lockTime)/1000,changed,retention,heldCount,activeCount};
+    const regions=cloudRegions(frame,w,h),usedRegions=new Set(),before=this.regionHistory;
+    for(const r of regions){const cx=r.x+r.w/2,cy=r.y+r.h/2;const overlap=q=>Math.max(0,Math.min(r.x+r.w,q.x+q.w)-Math.max(r.x,q.x))*Math.max(0,Math.min(r.y+r.h,q.y+q.h)-Math.max(r.y,q.y));
+      const candidates=before.filter(q=>Math.min(r.area,q.area)/Math.max(r.area,q.area)>.2&&Math.hypot(cx-q.x-q.w/2,cy-q.y-q.h/2)<Math.max(16,Math.min(50,r.w/2))).sort((a,b)=>overlap(b)-overlap(a));
+      const q=candidates.find(q=>!usedRegions.has(q.id));if(q)usedRegions.add(q.id);r.id=q?.id??this.regionID++;r.development=q?(candidates.filter(q=>overlap(q)>0).length>1?'Possible merged regions':r.area>q.area*1.25?'Expanding':r.area<q.area*.75?'Contracting':'Similar coverage'):candidates.length?'Possible fragmentation':'Newly resolved region';
+    }
+    const lostRegions=before.filter(q=>!usedRegions.has(q.id)).length;this.regionHistory=regions;
+
+    return {points:this.points,matched:vectors.length,coverage:frame.coverage,brightness:frame.brightness,mask:frame.mask,core:frame.core,blue:frame.blue,skyEvidence:frame.skyEvidence,validSky:frame.validSky,reason:frame.reason,regions,lostRegions,motion,lockedCount:this.tracks.length,generation:this.generation,lockAge:this.lockTime===null?0:(time-this.lockTime)/1000,changed,retention,heldCount,activeCount};
   }
 }

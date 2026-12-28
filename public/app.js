@@ -1,4 +1,8 @@
 import {SkyTracker} from './tracker.js';
+import {setupInstrument,attachInstrument,stopInstrument,simulationInstrument,drawInstrument,rawDisplay,originalTrackingPixels,skyPointing,geometry,observeInstrument,updateGPS,enableOrientation,instrumentTelemetry} from './instrument.js';
+import {setupRooms,setRoomRole,deactivateRooms,attachRoomFrame,setRoomSource} from './rooms-ui.js';
+import {setupSatellite,setSatelliteActive,satelliteSnapshot} from './satellite-ui.js';
+import {setupReplay,recordObservation} from './replay.js';
 import {AutoExposure,enableHardwareExposure} from './lowlight.js';
 import {setPairSource,prepareShareFrame,offerShareFrame} from './pair.js';
 import {direction,clamp,forecastIndex,imageDirection,opticalProjection,mercator,offsetLocation} from './science.js';
@@ -9,7 +13,7 @@ const currKeys=['temperature_2m','relative_humidity_2m','apparent_temperature','
 const hourlyKeys=['temperature_2m','relative_humidity_2m','dew_point_2m','precipitation_probability','precipitation','rain','showers','snowfall','weather_code','pressure_msl','surface_pressure','cloud_cover','cloud_cover_low','cloud_cover_mid','cloud_cover_high','visibility','wind_speed_10m','wind_speed_80m','wind_speed_120m','wind_speed_180m','wind_direction_10m','wind_direction_80m','wind_direction_120m','wind_direction_180m','wind_gusts_10m','uv_index','freezing_level_height','cape','lifted_index','convective_inhibition','boundary_layer_height','shortwave_radiation','direct_radiation','diffuse_radiation','sunshine_duration'];
 const airKeys=['european_aqi','us_aqi','pm2_5','pm10','ozone','nitrogen_dioxide','sulphur_dioxide','carbon_monoxide','dust','aerosol_optical_depth'];
 let location=null,weather=null,air=null,request=0,controller=null,weatherTime=null,stream=null,mode='idle',lastTick=0,raf=0,tracker=new SkyTracker(),result=null,log=[],lastLog=0,cameraToken=0,projection=null,gpsWatch=null,gpsTimer=null,gpsBest=null;
-const exposure=new AutoExposure();let exposureInfo=null,hardwareExposure=false;
+const exposure=new AutoExposure();let exposureInfo=null,hardwareExposure=false,processingInterval=320;
 const canvas=$('sky'),ctx=canvas.getContext('2d',{willReadFrequently:true}),frame=document.createElement('canvas');frame.width=320;frame.height=180;const fx=frame.getContext('2d',{willReadFrequently:true});
 const demoCanvas=document.createElement('canvas');demoCanvas.width=640;demoCanvas.height=360;const demoCtx=demoCanvas.getContext('2d');let demoStart=0,baseDemo=null;
 const metrics={
@@ -31,7 +35,7 @@ async function selectLocation(lat,lon,name,device=false,accuracy=null){
   if(!Number.isFinite(lat)||!Number.isFinite(lon)||Math.abs(lat)>90||Math.abs(lon)>180)return;
   // Exact GPS remains transient in the browser for the map overlay. Weather services receive only a rounded area.
   if(!device)stopGPS();
-  location={lat,lon,weatherLat:rounded(lat),weatherLon:rounded(lon),name,device,accuracy};
+  location={lat,lon,weatherLat:rounded(lat),weatherLon:rounded(lon),name,device,accuracy};updateGPS(location);
   weather=null;air=null;weatherTime=null;
   set('locationText',device?'Device GPS · '+(Number.isFinite(accuracy)?'reported accuracy ±'+Math.round(accuracy)+' m':'accuracy unknown')+' · Weather requested for rounded nearby area':name+' · Selected city area');
   $('searchResults').hidden=true;$('refresh').disabled=false;set('connection','Loading models');$('connection').classList.remove('online');renderWeather();drawMap(true);await loadWeather();
@@ -83,7 +87,7 @@ $('geo').onclick=()=>{
     gpsBest={latitude,longitude,accuracy};
     const sameArea=location?.device&&rounded(latitude)===location.weatherLat&&rounded(longitude)===location.weatherLon;
     if(sameArea){
-      location.lat=latitude;location.lon=longitude;location.accuracy=accuracy;
+      location.lat=latitude;location.lon=longitude;location.accuracy=accuracy;updateGPS(location);
       set('locationText','Device GPS · '+(Number.isFinite(accuracy)?'reported accuracy ±'+Math.round(accuracy)+' m':'accuracy unknown')+' · Weather requested for rounded nearby area');
       drawMap(true);
     }else selectLocation(latitude,longitude,'Device GPS',true,accuracy);
@@ -115,30 +119,34 @@ function demoImage(){
 function drawDemo(time){if(!baseDemo)demoImage();const shift=((time-demoStart)/1000*5)%640;const x=Math.floor(shift);ctx.drawImage(baseDemo,x,0);ctx.drawImage(baseDemo,x-640,0);}
 function paintPlaceholder(){const grad=ctx.createLinearGradient(0,0,0,360);grad.addColorStop(0,'#142d44');grad.addColorStop(1,'#0c1827');ctx.fillStyle=grad;ctx.fillRect(0,0,640,360);ctx.strokeStyle='#34556855';ctx.lineWidth=1;for(let y=0;y<360;y+=30){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(640,y);ctx.stroke()}for(let x=0;x<640;x+=30){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,360);ctx.stroke()}}
 function stopCamera(message='Camera off. Use a stationary, sky-only view; movement of the device can mimic cloud movement.'){
-  cameraToken++;cancelAnimationFrame(raf);if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;$('video').srcObject=null;mode='idle';setPairSource('idle');exposure.reset();exposureInfo=null;hardwareExposure=false;set('lightStatus','Auto low-light enhancement enabled · awaiting camera');result=null;projection=null;tracker.reset();$('calibrated').checked=false;
+  cameraToken++;stopGPS();cancelAnimationFrame(raf);if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;$('video').srcObject=null;mode='idle';setPairSource('idle');setRoomSource('idle');stopInstrument();exposure.reset();exposureInfo=null;hardwareExposure=false;set('lightStatus','Auto low-light enhancement enabled · awaiting camera');result=null;projection=null;tracker.reset();$('calibrated').checked=false;
   $('cameraPlaceholder').hidden=false;$('startCamera').disabled=false;$('demo').disabled=false;$('stopCamera').disabled=true;$('resetTracker').disabled=true;$('cameraMode').classList.remove('live');set('cameraMode','STANDBY');set('liveLabel','SKY VIEW');set('tick','—');set('trackBadge','0 / 400');set('coverageBadge','CLOUD-LIKE AREA —');for(const id of ['pointCount','pixelSpeed','imageDirection','agreement'])set(id,'—');set('cameraStatus',message);paintPlaceholder();renderRain();drawMap();
 }
-function startMode(next){mode=next;setPairSource(next);exposure.reset();tracker.setMode(next==='demo'?'strict':$('detectionMode').value);result=null;lastTick=0;lastLog=0;demoStart=performance.now();$('calibrated').checked=false;$('cameraPlaceholder').hidden=true;$('stopCamera').disabled=false;$('resetTracker').disabled=false;$('cameraMode').classList.add('live');set('cameraMode',next==='demo'?'SIMULATION':'CAMERA LIVE');set('liveLabel',next==='demo'?'SYNTHETIC SKY':'LOCAL CAMERA');set('cameraStatus',next==='demo'?'Synthetic moving sky: tests tracking only. No optical map trajectory or weather prediction is derived from simulation.':'Keep the phone still and frame only sky. Tracker detects cloud-like textured pixels; not a trained classifier.');raf=requestAnimationFrame(loop);}
-$('startCamera').onclick=async()=>{if(!navigator.mediaDevices?.getUserMedia){set('cameraStatus','Camera requires HTTPS or localhost and a supported browser.');return;}const token=++cameraToken;$('startCamera').disabled=true;$('demo').disabled=true;set('cameraStatus','Requesting camera permission…');try{const s=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}},audio:false});if(token!==cameraToken){s.getTracks().forEach(t=>t.stop());return;}stream=s;$('video').srcObject=s;await $('video').play();if(token!==cameraToken)return;hardwareExposure=await enableHardwareExposure(stream.getVideoTracks()[0]);if(token!==cameraToken)return;stream.getVideoTracks()[0]?.addEventListener('ended',()=>{if(mode==='camera')stopCamera('Camera stopped by browser or device.');});startMode('camera');}catch(e){if(token===cameraToken)stopCamera('Camera unavailable: '+(e.name==='NotAllowedError'?'permission denied.':'could not start camera.'));}};
+function startMode(next){mode=next;setPairSource(next);setRoomSource(next);if(next==='demo')simulationInstrument();exposure.reset();tracker.setMode(next==='demo'?'strict':$('detectionMode').value);result=null;lastTick=0;lastLog=0;demoStart=performance.now();$('calibrated').checked=false;$('cameraPlaceholder').hidden=true;$('stopCamera').disabled=false;$('resetTracker').disabled=false;$('cameraMode').classList.add('live');set('cameraMode',next==='demo'?'SIMULATION':'CAMERA LIVE');set('liveLabel',next==='demo'?'SYNTHETIC SKY':'LOCAL CAMERA');set('cameraStatus',next==='demo'?'Synthetic moving sky: tests tracking only. No optical map trajectory or weather prediction is derived from simulation.':'Keep the phone still and frame only sky. Tracker detects cloud-like textured pixels; not a trained classifier.');raf=requestAnimationFrame(loop);}
+$('startCamera').onclick=async()=>{if(!navigator.mediaDevices?.getUserMedia){set('cameraStatus','Camera requires HTTPS or localhost and a supported browser.');return;}const token=++cameraToken;enableOrientation();if(currentMode==='combined'||currentMode==='optical')setSatelliteActive(true);$('startCamera').disabled=true;$('demo').disabled=true;$('stopCamera').disabled=false;set('cameraStatus','Requesting camera permission…');try{const s=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:$('cameraFacing').value},width:{ideal:1280},height:{ideal:720}},audio:false});if(token!==cameraToken){s.getTracks().forEach(t=>t.stop());return;}stream=s;$('video').srcObject=s;await $('video').play();if(token!==cameraToken)return;hardwareExposure=await enableHardwareExposure(stream.getVideoTracks()[0]);if(token!==cameraToken)return;await attachInstrument(stream.getVideoTracks()[0]);if(token!==cameraToken)return;stream.getVideoTracks()[0]?.addEventListener('ended',()=>{if(mode==='camera')stopCamera('Camera stopped by browser or device.');});startMode('camera');if($('gpsOnStart').checked&&!location?.device)$('geo').click();}catch(e){if(token===cameraToken)stopCamera('Camera unavailable: '+(e.name==='NotAllowedError'?'permission denied.':'could not start camera.'));}};
+$('cameraFacing').onchange=()=>{if(mode==='camera'){stopCamera('Camera selection changed. Start Observation to open selected camera.');}};
 $('demo').onclick=()=>{stopCamera();startMode('demo');};
 $('stopCamera').onclick=()=>stopCamera();
 $('resetTracker').onclick=()=>{tracker.reset();result=null;$('calibrated').checked=false;drawMap();};
-$('detectionMode').onchange=()=>{if(mode==='camera'){tracker.setMode($('detectionMode').value);result=null;$('calibrated').checked=false;drawMap();}if($('detectionMode').value==='overcast')set('cameraStatus','Overcast mode: only use with the entire frame pointed at daylight sky. Without blue sky, objects cannot reliably be separated from clouds.');else if($('detectionMode').value==='night')set('cameraStatus','Night sky only: detects visible illuminated cloud-like shapes after enhancement. Point only at sky. It cannot see clouds where there is no light.');else if(mode!=='demo')set('cameraStatus','Strict mode: tracks only cloud-like regions supported by visible blue sky.');};
+$('detectionMode').onchange=()=>{$('skyOnlyConfirmLabel').hidden=$('detectionMode').value==='strict';$('skyOnlyConfirmed').checked=false;if(mode==='camera'){tracker.setMode($('detectionMode').value);result=null;$('calibrated').checked=false;drawMap();}if($('detectionMode').value==='overcast')set('cameraStatus','Overcast mode: only use with the entire frame pointed at daylight sky. Without blue sky, objects cannot reliably be separated from clouds.');else if($('detectionMode').value==='night')set('cameraStatus','Night sky only: detects visible illuminated cloud-like shapes after enhancement. Point only at sky. It cannot see clouds where there is no light.');else if(mode!=='demo')set('cameraStatus','Strict mode: tracks only cloud-like regions supported by visible blue sky.');};
 function loop(time){
   if(mode==='idle')return;
-  if(time-lastTick>=320){
-    lastTick=time;
+  if(time-lastTick>=processingInterval){
+    const processStart=performance.now();lastTick=time;
     if(mode==='camera'){
-      const v=$('video');if(v.readyState<2){raf=requestAnimationFrame(loop);return;}const ratio=640/360,sw=Math.min(v.videoWidth,v.videoHeight*ratio),sh=sw/ratio;ctx.drawImage(v,(v.videoWidth-sw)/2,(v.videoHeight-sh)/2,sw,sh,0,0,640,360);
+      const v=$('video');if(v.readyState<2){raf=requestAnimationFrame(loop);return;}drawInstrument(ctx,v);
     }else drawDemo(time);
     if(mode==='camera'){
       const image=ctx.getImageData(0,0,640,360);
-      exposureInfo=exposure.enhance(image,$('autoExposure').checked);
+      exposureInfo=exposure.enhance(image,$('autoExposure').checked,{gain:Number($('manualGain').value),contrast:Number($('manualContrast').value)});
       if(exposureInfo.enhanced)ctx.putImageData(image,0,0);
-      set('lightStatus',exposureInfo.tooDark?'Too dark for reliable tracking · no usable optical detail':exposureInfo.enhanced?'Auto low-light · '+exposureInfo.gain.toFixed(1)+'× digital gain · '+(hardwareExposure?'camera auto-exposure + digital enhancement':'digital enhancement'):$('autoExposure').checked?'Auto low-light active · normal illumination':'Automatic enhancement off');
+      set('lightStatus',!$('autoExposure').checked&&!exposureInfo.tooDark?'Manual image enhancement · no fabricated detail':exposureInfo.tooDark?'Too dark for reliable tracking · no usable optical detail':exposureInfo.enhanced?(exposureInfo.dark?'Auto low-light · ':'Adaptive contrast · ')+exposureInfo.gain.toFixed(1)+'× digital gain · '+(hardwareExposure?'camera auto-exposure + digital enhancement':'digital enhancement'):$('autoExposure').checked?'Auto low-light active · normal illumination':'Automatic enhancement off');
     }else{exposureInfo=null;set('lightStatus','Simulation · synthetic lighting');}
     const shareReady=prepareShareFrame(canvas);
-    fx.drawImage(canvas,0,0,320,180);const img=fx.getImageData(0,0,320,180);if(mode==='camera'&&exposureInfo?.tooDark)img.data.fill(0);result=tracker.update(img.data,time);
+    fx.drawImage(canvas,0,0,320,180);const img=fx.getImageData(0,0,320,180);const blocked=mode==='camera'&&(exposureInfo?.tooDark||!skyPointing()||($('detectionMode').value!=='strict'&&!$('skyOnlyConfirmed').checked));
+    if(blocked)img.data.fill(0);
+    const original=mode==='camera'&&!blocked&&$('detectionMode').value!=='night'?originalTrackingPixels():null;
+    result=tracker.update(img.data,time,mode==='camera'?geometry():null,original);observeInstrument(result,img.data,exposureInfo,time,mode);attachRoomFrame(canvas,result,mode);rawDisplay(ctx);
     if($('mask').checked){ctx.fillStyle='#65e8c035';for(let j=0;j<180;j+=2)for(let i=0;i<320;i+=2)if(result.mask[j*320+i])ctx.fillRect(i*2,j*2,4,4);}
     for(const p of result.points){
       const x=p.x*2,y=p.y*2;
@@ -149,10 +157,11 @@ function loop(time){
       }
       ctx.fillStyle=p.age>1?'#77ffc3':'#d6f7a6';ctx.beginPath();ctx.arc(x,y,1.8,0,Math.PI*2);ctx.fill();
     }
-    if($('regions').checked){ctx.font='bold 10px system-ui';ctx.lineWidth=1.2;for(const [i,r] of result.regions.entries()){const color=r.appearance==='Darker'?'#ffcd8b':'#c3e8ff';ctx.strokeStyle=color;ctx.setLineDash([4,4]);ctx.strokeRect(r.x*2,r.y*2,r.w*2,r.h*2);ctx.setLineDash([]);const label='R'+(i+1)+' · '+r.appearance.toUpperCase();ctx.fillStyle='#0a1524ce';ctx.fillRect(r.x*2,Math.max(0,r.y*2-15),ctx.measureText(label).width+8,15);ctx.fillStyle=color;ctx.fillText(label,r.x*2+4,Math.max(11,r.y*2-4));}}
-    const m=result.motion;set('trackBadge',result.activeCount+' tracked · '+result.heldCount+' held / '+result.lockedCount);set('pointCount',result.matched+' / '+result.lockedCount);set('pixelSpeed',fmt(m?.speed,' px/s',1));set('imageDirection',imageDirection(m));set('agreement',fmt(m?m.agreement*100:null,'%'));set('coverageBadge','CLOUD-LIKE AREA '+fmt(result.coverage,'%'));const seconds=Math.floor(result.lockAge);set('tick',result.generation?'LOCK '+result.generation+' · '+Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0'):'AWAITING CLOUDS');
-    if(mode==='camera'){set('cameraStatus',exposureInfo?.tooDark?'The camera has insufficient light to track clouds. No points are invented.':exposureInfo?.dark&&$('detectionMode').value!=='night'&&!result.validSky?'Low light detected. Select Night sky only when your view is entirely pointed at the sky.':result.validSky?result.reason+' · '+result.lockedCount+' locked identities; '+result.activeCount+' tracked and '+result.heldCount+' held on cloud evidence. Green points are tracked; amber points are temporarily unconfirmed and excluded from motion. Keep the camera still.':result.reason+' — tracking paused. Point at sky. For fully grey daylight use Overcast sky only; for visible nighttime clouds choose Night sky only.');}
-    if(shareReady)offerShareFrame(result,mode,exposureInfo?.enhanced);renderRain();drawMap();if(time-lastLog>10000){lastLog=time;addLog(mode);}
+    if($('regions').checked){ctx.font='bold 10px system-ui';ctx.lineWidth=1.2;for(const [i,r] of result.regions.entries()){const color=r.appearance==='Darker'?'#ffcd8b':'#c3e8ff';ctx.strokeStyle=color;ctx.setLineDash([4,4]);ctx.strokeRect(r.x*2,r.y*2,r.w*2,r.h*2);ctx.setLineDash([]);const label='R'+(r.id||i+1)+' · '+r.appearance.toUpperCase();ctx.fillStyle='#0a1524ce';ctx.fillRect(r.x*2,Math.max(0,r.y*2-15),ctx.measureText(label).width+8,15);ctx.fillStyle=color;ctx.fillText(label,r.x*2+4,Math.max(11,r.y*2-4));}}
+    const m=result.motion;if(m&&m.agreement>=.6&&m.speed>.2){const x=m.x*2,y=m.y*2,angle=Math.atan2(m.dy,m.dx),len=25+Math.min(45,m.speed*2),ex=x+Math.cos(angle)*len,ey=y+Math.sin(angle)*len;ctx.strokeStyle='#69e8ff';ctx.fillStyle='#69e8ff';ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(ex,ey);ctx.stroke();ctx.beginPath();ctx.moveTo(ex,ey);ctx.lineTo(ex-9*Math.cos(angle-.45),ey-9*Math.sin(angle-.45));ctx.lineTo(ex-9*Math.cos(angle+.45),ey-9*Math.sin(angle+.45));ctx.closePath();ctx.fill();}set('trackBadge',result.activeCount+' tracked · '+result.heldCount+' held / '+result.lockedCount);set('pointCount',result.matched+' / '+result.lockedCount);set('pixelSpeed',fmt(m?.speed,' px/s',1));set('imageDirection',imageDirection(m));set('agreement',fmt(m?m.agreement*100:null,'%'));set('coverageBadge','CLOUD-LIKE AREA '+fmt(result.coverage,'%'));const seconds=Math.floor(result.lockAge);set('tick',result.generation?'LOCK '+result.generation+' · '+Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0'):'AWAITING CLOUDS');
+    if(mode==='camera'){set('cameraStatus',!skyPointing()?'Camera appears to point below the sky · tracking paused.':$('detectionMode').value!=='strict'&&!$('skyOnlyConfirmed').checked?'Confirm the entire camera view is sky before using this mode.':exposureInfo?.tooDark?'The camera has insufficient light to track clouds. No points are invented.':exposureInfo?.dark&&$('detectionMode').value!=='night'&&!result.validSky?'Low light detected. Select Night sky only when your view is entirely pointed at the sky.':result.validSky?result.reason+' · '+result.lockedCount+' locked identities; '+result.activeCount+' tracked and '+result.heldCount+' held on cloud evidence. Green points are tracked; amber points are temporarily unconfirmed and excluded from motion. Keep the camera still.':result.reason+' — tracking paused. Point at sky. For fully grey daylight use Overcast sky only; for visible nighttime clouds choose Night sky only.');}
+    if(shareReady)offerShareFrame(result,mode,exposureInfo?.enhanced);renderRain();drawMap();if(time-lastLog>10000){lastLog=time;addLog(mode);const t=instrumentTelemetry();recordObservation({type:'optical',time:new Date().toISOString(),source:mode,points:result.points,regions:result.regions,coverage:result.coverage,confidence:t.confidence,matched:result.matched,motion:result.motion,orientation:t.orientation,satellite:satelliteSnapshot()&&{time:satelliteSnapshot().time,confidence:satelliteSnapshot().confidence,fusion:satelliteSnapshot().fusion?.candidates?.map(r=>({id:r.id,score:r.score}))}});const p=$('opticalProfiles');p.replaceChildren();for(const r of result.regions){const d=document.createElement('div');d.textContent='R'+r.id+' · '+(r.area*100).toFixed(1)+'% of image · '+r.appearance+' · '+r.development;p.append(d);}}
+    processingInterval=Math.max(320,Math.min(850,processingInterval*.8+Math.max(320,(performance.now()-processStart)*3)*.2));
   }
   raf=requestAnimationFrame(loop);
 }
@@ -179,5 +188,29 @@ function drawMap(rebuild=false){
 function addLog(source){if(source==='weather'&&!weather)return;if(source==='camera'||source==='demo'||source==='weather'){log.unshift({time:new Date().toISOString(),source,tracks:source==='weather'?null:result?.matched,motion:source==='weather'?null:result?.motion?.speed,cover:source==='weather'?null:result?.coverage,rain:source==='demo'?null:hourValue('precipitation_probability')});log=log.slice(0,300);renderLog();}}
 function renderLog(){$('history').replaceChildren();$('export').disabled=!log.length;if(!log.length){const tr=document.createElement('tr'),td=document.createElement('td');td.colSpan=6;td.textContent='No observations yet.';tr.append(td);$('history').append(tr);return;}for(const row of log.slice(0,20)){const tr=document.createElement('tr');for(const v of [new Date(row.time).toLocaleTimeString(),row.source,fmt(row.tracks),fmt(row.motion,'',1),fmt(row.cover,'%',1),fmt(row.rain,'%')]){const td=document.createElement('td');td.textContent=v;tr.append(td);}$('history').append(tr);}}
 $('clearLog').onclick=()=>{log=[];renderLog();};$('export').onclick=()=>{const csv=['timestamp,source,matched_tracks,apparent_px_s,cloud_like_percent,model_precipitation_probability',...log.map(r=>[r.time,r.source,r.tracks??'',r.motion??'',r.cover??'',r.rain??''].join(','))].join('\n');const blob=new Blob([csv],{type:'text/csv'}),u=URL.createObjectURL(blob),a=document.createElement('a');a.href=u;a.download='sky-observations.csv';a.click();setTimeout(()=>URL.revokeObjectURL(u),1000);};
-let resizeTimer;window.addEventListener('resize',()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>{drawChart();drawMap(true);},150);});window.addEventListener('pagehide',()=>{stopGPS();if(stream)stream.getTracks().forEach(t=>t.stop());cancelAnimationFrame(raf);});
+let resizeTimer;window.addEventListener('resize',()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>{drawChart();drawMap(true);},150);});window.addEventListener('visibilitychange',()=>{if(document.hidden&&mode==='camera')stopCamera('Camera stopped while tab was hidden. Restart observation when ready.');});window.addEventListener('pagehide',()=>{stopGPS();stopInstrument();if(stream)stream.getTracks().forEach(t=>t.stop());cancelAnimationFrame(raf);});
 paintPlaceholder();renderWeather();drawMap();
+
+// Preserve original dashboard and move the camera panel into the multi-source stage only when needed.
+const cameraPanel=document.querySelector('.camera-panel'),originalWorkspace=$('originalWorkspace'),stage=$('observationStage'),satPanel=$('satellitePanel'),roomPanel=$('roomPanel2');
+let currentMode='optical';
+function setObservationMode(next){
+ if(!['optical','satellite','combined','host','accessory'].includes(next))return;
+ if(next!==currentMode){
+  if(next==='host'||next==='satellite')stopCamera('Local observation stopped; selected mode does not need your camera.');
+  if(currentMode==='host'||currentMode==='accessory')deactivateRooms();
+ }
+ currentMode=next;document.body.classList.remove('optical-mode','satellite-mode','combined-mode','host-mode','accessory-mode');document.body.classList.add(next+'-mode');
+ for(const b of $('modeNav').querySelectorAll('[data-mode]')){b.classList.toggle('primary',b.dataset.mode===next);b.setAttribute('aria-pressed',String(b.dataset.mode===next));}
+ originalWorkspace.prepend(cameraPanel);cameraPanel.hidden=false;satPanel.hidden=true;roomPanel.hidden=true;stage.hidden=true;stage.classList.remove('single');
+ if(next==='combined'){stage.hidden=false;stage.append(cameraPanel,satPanel);satPanel.hidden=false;}
+ if(next==='satellite'||next==='host'){stage.hidden=false;stage.classList.add('single');stage.append(satPanel);satPanel.hidden=false;}
+ if(next==='accessory'){stage.hidden=false;stage.classList.add('single');stage.append(cameraPanel);}
+ if(next==='host'||next==='accessory'){roomPanel.hidden=false;set('roomHeading',next==='host'?'Host control station':'Accessory sky camera');setRoomRole(next);}
+ setSatelliteActive(['satellite','combined','host'].includes(next));
+ if(next==='optical'){stage.hidden=true;satPanel.hidden=true;}
+ requestAnimationFrame(()=>{if(next==='optical'||next==='combined'){drawChart();drawMap(true);}});
+}
+for(const b of $('modeNav').querySelectorAll('[data-mode]'))b.onclick=()=>setObservationMode(b.dataset.mode);
+$('skyOnlyConfirmed').onchange=()=>{if(mode==='camera'){tracker.reset();result=null;}};setupInstrument();for(const id of ['manualGain','manualContrast'])$(id).oninput=()=>{$('autoExposure').checked=false;};setupReplay();setupSatellite(recordObservation);setupRooms({mode:setObservationMode,stop:()=>stopCamera(),reset:()=>{$('resetTracker').click();}});
+if(currentMode==='optical')setObservationMode('optical');
