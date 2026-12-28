@@ -31,3 +31,40 @@ export async function enableHardwareExposure(track){
   try{const caps=track.getCapabilities(),a={};if(caps.exposureMode?.includes?.('continuous'))a.exposureMode='continuous';if(caps.whiteBalanceMode?.includes?.('continuous'))a.whiteBalanceMode='continuous';if(caps.focusMode?.includes?.('continuous'))a.focusMode='continuous';if(Object.keys(a).length){await track.applyConstraints({advanced:[a]});return true;}}catch{}
   return false;
 }
+
+// Tracking-only night pipeline: spatial denoise and short, motion-gated temporal integration.
+// Nothing is reconstructed outside the camera signal; uniform or noise-dominated frames fail closed.
+export class NightVision{
+ constructor(){this.reset();}
+ reset(){this.previous=null;this.gain=1;}
+ process(rgba,w,h,{reset=false}={}){
+  if(reset)this.reset();
+  const g=new Float32Array(w*h),smooth=new Float32Array(w*h),hist=new Uint32Array(256),residuals=[];
+  for(let i=0;i<g.length;i++)g[i]=.299*rgba[i*4]+.587*rgba[i*4+1]+.114*rgba[i*4+2];
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++){
+   const i=y*w+x;let sum=0,n=0;
+   for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){const xx=x+dx,yy=y+dy;if(xx<0||xx>=w||yy<0||yy>=h)continue;const weight=dx===0&&dy===0?4:(dx===0||dy===0)?2:1;sum+=g[yy*w+xx]*weight;n+=weight;}
+   smooth[i]=sum/n;hist[Math.round(smooth[i])]++;
+   if(i%13===0)residuals.push(Math.abs(g[i]-smooth[i]));
+  }
+  residuals.sort((a,b)=>a-b);const noise=residuals[Math.floor(residuals.length/2)]||0;
+  const q=f=>{let n=0;for(let i=0;i<256;i++){n+=hist[i];if(n>=g.length*f)return i;}return 0;};
+  const low=q(.20),high=q(.95),peak=q(.985),spread=high-low;
+  const usable=peak>=5&&spread>=Math.max(3,noise*2.0);
+  let temporal=false;
+  if(usable&&this.previous?.length===smooth.length){let d=0,n=0;
+   for(let i=0;i<smooth.length;i+=17){d+=Math.abs(smooth[i]-this.previous[i]);n++;}
+   temporal=d/n<=Math.max(2,noise*2+spread*.12);
+  }
+  const raw=new Uint8ClampedArray(rgba.length),enhanced=new Uint8ClampedArray(rgba.length);
+  const target=usable?clamp(110/Math.max(spread,9),1,7):1;this.gain+=.3*(target-this.gain);
+  if(!usable)this.gain=1;
+  for(let i=0;i<smooth.length;i++){
+   // Weight prior frames only where current signal agrees; moving edges are never copied wholesale.
+   if(temporal&&Math.abs(smooth[i]-this.previous[i])<Math.max(2,spread*.15))smooth[i]=.72*smooth[i]+.28*this.previous[i];
+   const p=i*4,rawValue=usable?Math.round(smooth[i]):0,value=usable?clamp(24+(rawValue-low)*this.gain,0,255):0;
+   raw[p]=raw[p+1]=raw[p+2]=rawValue;enhanced[p]=enhanced[p+1]=enhanced[p+2]=value;raw[p+3]=enhanced[p+3]=255;
+  }
+  this.previous=usable?smooth:null;return {raw,enhanced,usable,temporal,noise,spread,gain:this.gain};
+ }
+}
