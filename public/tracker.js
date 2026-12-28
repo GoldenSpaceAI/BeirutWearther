@@ -79,9 +79,9 @@ function feature(g,w,x,y){
   return (a+b-Math.sqrt((a-b)**2+4*c*c))/2;
 }
 function seeds(frame,w,h,points,limit){
-  const result=[...points];const cell=5;let candidates=[];
+  const result=[...points];const cell=4;let candidates=[];
   for(let y=9;y<h-9;y+=cell)for(let x=9;x<w-9;x+=cell){
-    let best=null,score=25;
+    let best=null,score=11;
     for(let j=0;j<cell&&y+j<h-9;j+=2)for(let i=0;i<cell&&x+i<w-9;i+=2){
       const xx=x+i,yy=y+j,k=yy*w+xx;
       if(!frame.mask[k])continue;
@@ -90,7 +90,7 @@ function seeds(frame,w,h,points,limit){
     if(best)candidates.push({score,p:best});
   }
   candidates.sort((a,b)=>b.score-a.score);
-  for(const {p} of candidates){if(result.length>=limit)break;if(!result.some(q=>(q.x-p.x)**2+(q.y-p.y)**2<20))result.push(p);}
+  for(const {p} of candidates){if(result.length>=limit)break;if(!result.some(q=>(q.x-p.x)**2+(q.y-p.y)**2<10))result.push(p);}
   return result;
 }
 function error(a,b,w,x,y,u,v){
