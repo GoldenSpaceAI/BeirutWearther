@@ -4,19 +4,25 @@ export function median(a){if(!a.length)return null;const b=[...a].sort((x,y)=>x-
 export function analyzeFrame(image,w,h,mode='strict'){
   const g=new Uint8Array(w*h),candidate=new Uint8Array(w*h),blue=new Uint8Array(w*h),cloud=new Uint8Array(w*h);
   let usable=0,blueCount=0,neutralCount=0;
+  let nightThreshold=0,nightValid=false;
+  if(mode==='night'){
+    const hist=new Uint32Array(256);let count=0;for(let i=0;i<image.length;i+=16){hist[Math.round(.299*image[i]+.587*image[i+1]+.114*image[i+2])]++;count++;}
+    const quantile=q=>{let n=0;for(let i=0;i<256;i++){n+=hist[i];if(n>=count*q)return i;}return 0;};
+    const p30=quantile(.30),p90=quantile(.90);nightThreshold=Math.max(48,p30+Math.max(12,(p90-p30)*.30));nightValid=p90>=55&&p90-p30>=14;
+  }
   for(let i=0;i<g.length;i++){
     const r=image[i*4],gg=image[i*4+1],b=image[i*4+2],max=Math.max(r,gg,b),min=Math.min(r,gg,b),l=.299*r+.587*gg+.114*b;
     g[i]=l;if(l>45)usable++;
     const skyBlue=b>=75&&l>55&&b-r>=10&&gg-r>=4&&b>=gg-6&&(b-r)/Math.max(b,1)>.06;
     if(skyBlue){blue[i]=1;blueCount++;}
-    const neutral=(max-min)/Math.max(max,1)<(mode==='overcast'?.21:.18);
+    const neutral=(max-min)/Math.max(max,1)<(mode==='night'?.23:mode==='overcast'?.21:.18);
     const coolOrNeutral=r<=gg+12&&r<=b+15&&b-r<=Math.max(11,b*.065);
-    if(!skyBlue&&neutral&&coolOrNeutral&&l>(mode==='overcast'?62:92)){candidate[i]=1;neutralCount++;}
+    if(!skyBlue&&neutral&&coolOrNeutral&&l>(mode==='night'?nightThreshold:mode==='overcast'?62:92)){candidate[i]=1;neutralCount++;}
   }
   const blueFraction=blueCount/g.length,lit=usable/g.length,neutralFraction=neutralCount/g.length;
   const overcast=mode==='overcast'&&neutralFraction>=.45&&lit>.65;
-  const valid=lit>.60&&(blueFraction>=.035||overcast);
-  if(!valid)return {gray:g,mask:cloud,candidate,blue,coverage:null,brightness:null,skyEvidence:blueFraction,validSky:false,reason:lit<=.60?'Insufficient daylight':mode==='overcast'?'Not enough neutral sky-like area':'Not enough visible blue sky'};
+  const night=mode==='night'&&nightValid&&neutralFraction>=.012;const valid=night||(lit>.60&&(blueFraction>=.035||overcast));
+  if(!valid)return {gray:g,mask:cloud,candidate,blue,coverage:null,brightness:null,skyEvidence:blueFraction,validSky:false,reason:mode==='night'?'Insufficient night-sky contrast':lit<=.60?'Insufficient daylight':mode==='overcast'?'Not enough neutral sky-like area':'Not enough visible blue sky'};
   // Require cloud-sized connected regions, not individual grey/white pixels.
   const step=Math.max(2,Math.floor(Math.min(w,h)/36)),cols=Math.ceil(w/step),rows=Math.ceil(h/step),total=cols*rows;
   const classes=new Uint8Array(total),seen=new Uint8Array(total),accepted=new Uint8Array(total);
@@ -45,8 +51,8 @@ export function analyzeFrame(image,w,h,mode='strict'){
     // Auto rejects ambiguous areas and straight-edged, bottom-connected structures.
     const likelyStructure=rectangularity>.84&&size<total*.70&&(touchesBottom||size>total*.025);
     const surrounded=skyEdges>=3&&skyEdges/Math.max(1,perimeter)>=.38&&skySides>=2;
-    const broadOvercast=overcast&&(size>=total*.06);
-    if(size<Math.max(3,Math.floor(total*.002))||(!broadOvercast&&(!surrounded||likelyStructure)))continue;
+    const broadOvercast=overcast&&(size>=total*.06),nightRegion=night&&size>=total*.012&&!likelyStructure;
+    if(size<Math.max(3,Math.floor(total*.002))||(!broadOvercast&&!nightRegion&&(!surrounded||likelyStructure)))continue;
     for(const i of queue)accepted[i]=1;
   }
   let cover=0,bright=0;
@@ -54,7 +60,7 @@ export function analyzeFrame(image,w,h,mode='strict'){
     const i=y*w+x;const cell=Math.floor(y/step)*cols+Math.floor(x/step);
     if(candidate[i]&&accepted[cell]){cloud[i]=1;cover++;bright+=g[i];}
   }
-  return {gray:g,mask:cloud,candidate,blue,coverage:100*cover/g.length,brightness:cover?bright/cover:null,skyEvidence:blueFraction,validSky:true,reason:overcast?'Manual overcast sky mode':cover?'Sky-supported cloud regions':'Sky detected; no confirmed cloud regions'};
+  return {gray:g,mask:cloud,candidate,blue,coverage:100*cover/g.length,brightness:cover?bright/cover:null,skyEvidence:blueFraction,validSky:true,reason:night?'Night sky · illuminated cloud-like regions':overcast?'Manual overcast sky mode':cover?'Sky-supported cloud regions':'Sky detected; no confirmed cloud regions'};
 }
 // Keep short-lived regional segmentation evidence, but NEVER carry it onto a currently blue pixel.
 // A core pixel must be surrounded by cloud-like color to avoid flicker at cloud edges.
@@ -158,7 +164,7 @@ function maskChange(reference,frame,w,h,dx,dy){
 }
 export class SkyTracker{
   constructor(w=320,h=180,limit=MAX_POINTS){this.w=w;this.h=h;this.limit=limit;this.mode='strict';this.reset();}
-  setMode(mode){this.mode=mode==='overcast'?'overcast':'strict';this.reset();}
+  setMode(mode){this.mode=['overcast','night'].includes(mode)?mode:'strict';this.reset();}
   reset(){this.prev=null;this.points=[];this.tracks=[];this.time=0;this.frames=0;this.lockTime=null;this.reference=null;this.driftX=0;this.driftY=0;this.changeSince=null;this.generation=0;this.nextID=1;this.maskHistory=null;this.velocity={x:0,y:0};}
   lock(frame,time,keep=[]){
     const all=seeds(frame,this.w,this.h,keep,this.limit);
