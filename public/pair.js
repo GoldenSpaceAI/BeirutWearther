@@ -28,7 +28,7 @@ function updateUI(message){
   else if(state==='streaming')set('pairStatus',viewer?'Connected to the camera device. Frames and points are received through the private session.':'Sharing sky view with your paired viewer. Disconnect at any time.');
   else set('pairStatus',camera?'Enter the viewer pairing code.':'Choose a device role.');
   if(session?.expiresAt){const seconds=Math.max(0,Math.ceil((session.expiresAt-Date.now())/1000));set('pairExpiry','Code expires in '+Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0'));}
-  $('pairOpen').textContent=state==='streaming'&&camera?'● Sharing camera':isConnected?'Connected device':'Connect device';
+  $('pairOpen').textContent=state==='streaming'&&camera?'● Sharing camera':isConnected?'Connected viewer':'Classic viewer';
 }
 function clearTimers(){clearTimeout(timer);clearTimeout(frameTimer);timer=frameTimer=0;}
 function reset(message='Disconnected. Create a new code to reconnect.'){

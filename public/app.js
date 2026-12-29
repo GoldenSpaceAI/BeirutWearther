@@ -221,5 +221,6 @@ function setObservationMode(next){
  requestAnimationFrame(()=>{if(next==='optical'||next==='combined'){drawChart();drawMap(true);}});
 }
 for(const b of $('modeNav').querySelectorAll('[data-mode]'))b.onclick=()=>setObservationMode(b.dataset.mode);
-$('skyOnlyConfirmed').onchange=()=>{if(mode==='camera'){tracker.reset();result=null;}};setupInstrument();for(const id of ['manualGain','manualContrast'])$(id).oninput=()=>{$('autoExposure').checked=false;};setupReplay();setupSatellite(recordObservation);setupRooms({mode:setObservationMode,stop:()=>stopCamera(),reset:()=>{$('resetTracker').click();}});
+$('skyOnlyConfirmed').onchange=()=>{if(mode==='camera'){tracker.reset();result=null;}};setupInstrument();for(const id of ['manualGain','manualContrast'])$(id).oninput=()=>{$('autoExposure').checked=false;};setupReplay();setupSatellite(recordObservation);setupRooms({mode:setObservationMode,startCamera:()=> $('startCamera').onclick(),stop:()=>stopCamera(),reset:()=>{$('resetTracker').click();}});
+$('connectDevices').onclick=()=>{setObservationMode(currentMode==='accessory'?'accessory':'host');$('roomPanel2').scrollIntoView({block:'start'});};
 if(currentMode==='optical')setObservationMode('optical');

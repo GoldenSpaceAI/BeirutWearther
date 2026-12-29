@@ -1,17 +1,19 @@
 // Daylight cloud-sheet detection. Uses spatially coherent, low-chroma sky evidence,
 // not a neutral-pixel threshold alone. Conservatively rejects sharp foreground edges.
-export function detectOvercast(image,gray,w,h){
+export function detectOvercast(image,gray,w,h,previous=null){
  const n=w*h,plausible=new Uint8Array(n),clear=new Uint8Array(n);
  const step=Math.max(3,Math.floor(Math.min(w,h)/36)),cols=Math.ceil(w/step),rows=Math.ceil(h/step),total=cols*rows;
- let light=0,strongBlue=0;
+ let light=0,strongBlue=0,prior=0,overlap=0;
  for(let i=0;i<n;i++){
   const r=image[i*4],g=image[i*4+1],b=image[i*4+2],hi=Math.max(r,g,b),lo=Math.min(r,g,b),l=gray[i];
   if(l>80&&b-r>b*.30&&g>r+6){clear[i]=1;strongBlue++;}
-  if(l>=82&&(hi-lo)/Math.max(1,hi)<.30&&r<=g+12&&b>=r-12){plausible[i]=1;light++;}
+  if(previous?.[i])prior++;
+  if(l>=72&&(hi-lo)/Math.max(1,hi)<.31&&r<=g+12&&b>=r-12&&!clear[i]){plausible[i]=1;light++;if(previous?.[i])overlap++;}
  }
  // Blue gaps are handled by the regular detector. A broad grey/blue-grey sheet
  // only qualifies if it dominates the visible scene.
- if(light/n<.45||strongBlue/n>.075)return null;
+ const continuity=prior/n>.30&&overlap/prior>.78;
+ if(light/n<(continuity?.35:.43)||strongBlue/n>.09)return null;
  const ok=new Uint8Array(total),mean=new Float32Array(total),rough=new Float32Array(total);
  for(let cy=0;cy<rows;cy++)for(let cx=0;cx<cols;cx++){
   let count=0,support=0,sum=0,edges=0,texture=0,samples=0;
@@ -31,7 +33,7 @@ export function detectOvercast(image,gray,w,h){
  for(let x=0;x<cols;x++)add(x);
  for(let y=0;y<Math.ceil(rows*.21);y++){add(y*cols);add(y*cols+cols-1);}
  for(let j=0;j<queue.length;j++){const i=queue[j],x=i%cols,y=Math.floor(i/cols);if(x>0)add(i-1);if(x<cols-1)add(i+1);if(y>0)add(i-cols);if(y<rows-1)add(i+cols);}
- if(queue.length<total*.40)return null;
+ if(queue.length<total*(continuity?.33:.38))return null;
  const levels=[],curvatures=[],roughness=[];
  // Compare brightness on larger scales, away from sharp boundaries. Flat
  // walls, smooth blue gradients and pixel noise do not establish cloud texture.
@@ -44,7 +46,9 @@ export function detectOvercast(image,gray,w,h){
  if(levels.length<Math.max(8,total*.10))return null;
  const quantile=(a,q)=>{a.sort((x,y)=>x-y);return a[Math.floor((a.length-1)*q)];};
  const range=quantile(levels,.9)-quantile(levels,.1),noise=quantile(roughness,.5),curvature=quantile(curvatures,.65);
- if(range<7||curvature<Math.max(1.7,noise*1.35))return null;
+ // Coherent low-frequency texture can be much fainter than the old thresholds.
+ // Still refuse flat/linear skies and fine random noise, including during continuity.
+ if(range<(continuity?3.5:5)||curvature<Math.max(continuity?.65:1.05,noise*1.50))return null;
  const mask=new Uint8Array(n),candidate=new Uint8Array(n);
  let cover=0,sum=0;
  for(let y=0;y<h;y++)for(let x=0;x<w;x++){

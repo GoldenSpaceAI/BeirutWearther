@@ -27,9 +27,10 @@ export function normalizeCommand(d){
 }
 export function createRoomHandler({now=Date.now,maxRooms=24,maxDevices=3}={}){
  const rooms=new Map(),codes=new Map(),limits=new Map(),rate=(req,key,limit)=>{const ip=(req.socket.remoteAddress||'unknown')+'|'+String(req.headers['x-forwarded-for']||'').split(',').at(-1)?.trim().slice(0,64),id=key+ip,t=now();let a=limits.get(id);if(!a||t-a.t>60000){if(limits.size>5000)return false;a={t,n:0};limits.set(id,a);}return ++a.n<=limit;};
- const cleanup=()=>{const t=now();for(const [id,r] of rooms){if(t>=r.expires||t-r.hostSeen>120000){rooms.delete(id);codes.delete(r.code);continue;}for(const [i,d] of r.devices){if(t-d.seen>120000){r.devices.delete(i);}else if(t-d.seen>12000){d.frame=null;d.sharing=false;}}if(t>=r.codeExpires)codes.delete(r.code);}for(const [k,v] of limits)if(t-v.t>60000)limits.delete(k);};
+ const clearStream=d=>{d.sharing=false;d.frame=null;d.frameAt=0;d.viewedSeq=0;d.viewedAt=0;d.streamEpoch++;};
+ const cleanup=()=>{const t=now();for(const [id,r] of rooms){if(t>=r.expires||t-r.hostSeen>120000){rooms.delete(id);codes.delete(r.code);continue;}for(const [i,d] of r.devices){if(t-d.seen>120000){r.devices.delete(i);}else if(t-d.seen>12000){if(d.sharing)clearStream(d);}}if(t>=r.codeExpires)codes.delete(r.code);}for(const [k,v] of limits)if(t-v.t>60000)limits.delete(k);};
  const timer=setInterval(cleanup,10000);timer.unref?.();
- const state=(r,role,d)=>({role,expiresAt:r.expires,codeExpires:r.codeExpires,devices:role==='host'?[...r.devices.values()].map(x=>({id:x.id,approved:x.approved,sharing:x.sharing&&!!x.frame&&now()-x.frameAt<8000,age:now()-x.seen,sequence:x.seq,telemetry:x.telemetry,commandStatus:x.commandStatus})):undefined,approved:d?.approved??null,sharing:d?.sharing??false,hostOnline:now()-r.hostSeen<12000,commands:role==='accessory'?d.commands:undefined});
+ const state=(r,role,d)=>({role,expiresAt:r.expires,codeExpires:r.codeExpires,devices:role==='host'?[...r.devices.values()].map(x=>({id:x.id,approved:x.approved,publishing:x.sharing,streamEpoch:x.streamEpoch,sharing:x.sharing&&!!x.frame&&now()-x.frameAt<8000,frameAge:x.frame?now()-x.frameAt:null,age:now()-x.seen,sequence:x.seq,telemetry:x.telemetry,commandStatus:x.commandStatus})):undefined,approved:d?.approved??null,sharing:d?.sharing??false,streamEpoch:d?.streamEpoch??null,sequence:d?.seq??0,viewedSeq:d?.viewedSeq??0,viewedAge:d?.viewedAt?now()-d.viewedAt:null,hostOnline:now()-r.hostSeen<12000,commands:role==='accessory'?d.commands:undefined});
  async function handler(req,res,u){
   if(!u.pathname.startsWith('/api/rooms/'))return false;cleanup();
   const op=u.pathname.slice(11),method=req.method,origin=req.headers.origin;
@@ -45,7 +46,7 @@ export function createRoomHandler({now=Date.now,maxRooms=24,maxDevices=3}={}){
     const data=await body(req,1024),code=String(data.code||'').replace(/\s|-/g,'').toUpperCase(),r=rooms.get(codes.get(code));
     if(!r||now()>=r.codeExpires)throw fail(404,'Room code invalid or expired');
     if(r.devices.size>=maxDevices)throw fail(409,'Room is full');
-    const d={id:secret().slice(0,12),token:secret(),seen:now(),approved:false,sharing:false,frame:null,seq:0,frameAt:0,lastUpload:0,commands:[],commandSeq:0,commandStatus:null,telemetry:null};r.devices.set(d.id,d);
+    const d={id:secret().slice(0,12),token:secret(),seen:now(),approved:false,sharing:false,frame:null,seq:0,frameAt:0,lastUpload:0,streamEpoch:0,viewedSeq:0,viewedAt:0,commands:[],commandSeq:0,commandStatus:null,telemetry:null};r.devices.set(d.id,d);
     json(res,200,{roomId:r.id,deviceId:d.id,token:d.token,role:'accessory',expiresAt:r.expires});return true;
    }
    const r=rooms.get(req.headers['x-room-id']),token=String(req.headers.authorization||'').replace(/^Bearer /,'');
@@ -60,17 +61,18 @@ export function createRoomHandler({now=Date.now,maxRooms=24,maxDevices=3}={}){
     if(op==='approve'&&method==='POST'){target.approved=true;json(res,200,{approved:true});return true;}
     if(op==='remove'&&method==='POST'){r.devices.delete(target.id);json(res,200,{removed:true});return true;}
     if(!target.approved)throw fail(403,'Accessory not approved');
-    if(op==='frame'&&method==='GET'){if(!target.sharing||!target.frame||now()-target.frameAt>8000||Number(u.searchParams.get('after')||0)>=target.seq)json(res,204);else json(res,200,{...target.frame,sequence:target.seq,telemetry:target.telemetry});return true;}
+    if(op==='frame'&&method==='GET'){if(!target.sharing||!target.frame||now()-target.frameAt>8000||Number(u.searchParams.get('after')||0)>=target.seq)json(res,204);else json(res,200,{...target.frame,sequence:target.seq,streamEpoch:target.streamEpoch,telemetry:target.telemetry});return true;}
+    if(op==='viewed'&&method==='POST'){const a=await body(req,1024);if(!target.sharing||a.streamEpoch!==target.streamEpoch||!Number.isInteger(a.sequence)||a.sequence<1||a.sequence>target.seq)throw fail(409,'Frame no longer current');target.viewedSeq=Math.max(target.viewedSeq,a.sequence);target.viewedAt=now();json(res,200,{ok:true});return true;}
     if(op==='command'&&method==='POST'){const command=normalizeCommand(await body(req,1024));if(!command)throw fail(400,'Unsupported command');if(command.key!=='stop'&&!target.telemetry?.controls)throw fail(403,'Accessory has not enabled host controls');if(target.commands.length>=12)throw fail(429,'Accessory command queue full');const id=++target.commandSeq;target.commands.push({...command,id,at:now()});json(res,202,{id});return true;}
    }else{
     if(!d.approved)throw fail(403,'Waiting for host approval');
-    if(op==='start'&&method==='POST'){d.sharing=true;d.frame=null;d.frameAt=0;json(res,200,{sharing:true});return true;}
-    if(op==='stop'&&method==='POST'){d.sharing=false;d.frame=null;json(res,200,{sharing:false});return true;}
+    if(op==='start'&&method==='POST'){clearStream(d);d.sharing=true;d.lastUpload=0;json(res,200,{sharing:true,streamEpoch:d.streamEpoch});return true;}
+    if(op==='stop'&&method==='POST'){clearStream(d);json(res,200,{sharing:false});return true;}
     if(op==='telemetry'&&method==='POST'){d.telemetry=telemetry(await body(req,15000));json(res,200,{ok:true});return true;}
     if(op==='ack'&&method==='POST'){const a=await body(req,1024);if(!Number.isInteger(a.id)||!d.commands.some(c=>c.id===a.id))throw fail(400,'Unknown command');d.commands=d.commands.filter(c=>c.id!==a.id);d.commandStatus={id:a.id,ok:a.ok===true,message:String(a.message||'').slice(0,100)};json(res,200,{ok:true});return true;}
     if(op==='frame'&&method==='POST'){
-     if(!d.sharing)throw fail(409,'Sharing not active');if(d.lastUpload&&now()-d.lastUpload<280)throw fail(429,'Frame rate limited');const data=await body(req);
-     if(!rooms.has(r.id)||!r.devices.has(d.id)||!d.sharing)throw fail(409,'Session ended');
+     if(!d.sharing)throw fail(409,'Sharing not active');if(d.lastUpload&&now()-d.lastUpload<280)throw fail(429,'Frame rate limited');const streamEpoch=d.streamEpoch,data=await body(req);
+     if(!rooms.has(r.id)||!r.devices.has(d.id)||!d.sharing||streamEpoch!==d.streamEpoch||(data.streamEpoch!==undefined&&data.streamEpoch!==d.streamEpoch))throw fail(409,'Session ended');
      d.frame=sanitizeFrame(data);d.frameAt=now();d.lastUpload=now();d.seq++;d.telemetry=telemetry(data.telemetry);json(res,200,{sequence:d.seq});return true;
     }
    }

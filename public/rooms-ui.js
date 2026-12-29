@@ -1,3 +1,4 @@
+import {encodeJPEG,observationFields,loadJPEG} from './room-stream.js';
 import {drawQR} from './qr.js';
 import {instrumentTelemetry,setZoom,applyHardware} from './instrument.js';
 import {setRemoteFusion} from './satellite-ui.js';
@@ -5,26 +6,30 @@ import {direction} from './science.js';
 import {recordObservation} from './replay.js';
 const $=id=>document.getElementById(id),set=(id,v)=>{$(id).textContent=v;};
 let room=null,role=null,approved=false,sharing=false,source='idle',poll=null,epoch=0,busy=false,frameBusy=false,lastFrame=0,lastTelemetry=0,localConsent=false,selected=null,devices=new Map(),commandBusy=false,lastCommand=0,callbacks={},active=false;
+let streamEpoch=null,revision=0,transitioning=false,snapshot=null,snapshotAt=0,lastSent=0,transferError='',lastViewed=0;
+const snapshotCanvas=document.createElement('canvas');snapshotCanvas.width=480;snapshotCanvas.height=270;const sx=snapshotCanvas.getContext('2d');
 const frameCanvas=document.createElement('canvas');frameCanvas.width=480;frameCanvas.height=270;const fx=frameCanvas.getContext('2d');
 const headers=(s=room)=>s?{'Authorization':'Bearer '+s.token,'X-Room-Id':s.roomId,...(s.deviceId?{'X-Device-Id':s.deviceId}:{})}:{};
 async function request(op,{method='GET',data,device,after,s=room,timeout=6000}={}){
  const q=new URLSearchParams();if(device)q.set('device',device);if(after!==undefined)q.set('after',String(after));
- const r=await fetch('/api/rooms/'+op+(q.toString()?'?'+q:''),{method,headers:{...headers(s),...(data!==undefined?{'Content-Type':'application/json'}:{})},body:data===undefined?undefined:JSON.stringify(data),signal:AbortSignal.timeout(timeout),cache:'no-store'});
- if(r.status===204)return null;const res=await r.json();if(!r.ok)throw Object.assign(Error(res.error||'Room request failed'),{status:r.status});return res;
+ const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),timeout);
+ try{const r=await fetch('/api/rooms/'+op+(q.toString()?'?'+q:''),{method,headers:{...headers(s),...(data!==undefined?{'Content-Type':'application/json'}:{})},body:data===undefined?undefined:JSON.stringify(data),signal:controller.signal,cache:'no-store'});
+ if(r.status===204)return null;const res=await r.json();if(!r.ok)throw Object.assign(Error(res.error||'Room request failed'),{status:r.status});return res;}finally{clearTimeout(timer);}
 }
 function status(s){set('roomStatus',s);}
 function updateUI(){
  $('roomCreate').hidden=!!room||role==='accessory';$('roomJoinBox').hidden=!!room||role==='host';$('roomCodeBox').hidden=!room||room.role!=='host';$('roomLeave').hidden=!room;
- $('accessoryOptions').hidden=role!=='accessory';$('roomShare').disabled=!room||!approved||sharing||source==='idle';$('roomStopShare').disabled=!sharing;
+ $('accessoryOptions').hidden=role!=='accessory';$('roomShare').disabled=!room||!approved||sharing||transitioning;$('roomShare').textContent=source==='idle'?'Start camera & share':'Start sharing sky view';$('roomStopShare').disabled=!sharing;
  $('roomCards').hidden=role!=='host';$('remoteControls2').hidden=role!=='host'||!selected;
- $('roomShareIndicator').hidden=!sharing;
+ $('roomShareIndicator').hidden=!sharing;$('roomShareIndicator').textContent=lastViewed?'● HOST RECEIVING':'● SHARING AUTHORIZED';
+ $('roomTransferStatus').hidden=role!=='accessory';if(role==='accessory')set('roomTransferStatus',transferError||(!sharing?'Camera stream not shared':lastViewed?'Host displayed frame #'+lastViewed+' · latest sent #'+lastSent:lastSent?'Sent frame #'+lastSent+' · waiting for host display':'Waiting to send first camera image…'));
 }
 function renderCode(){
  if(!room?.code)return;set('roomCode',room.code);set('roomExpiry','Expires '+new Date(room.codeExpires).toLocaleTimeString());
  try{drawQR($('roomQR'),location.origin+'/#room='+room.code);}catch{set('roomExpiry','QR unavailable; use the room code.');}
 }
 function startPoll(){clearInterval(poll);poll=setInterval(tick,850);tick();}
-function reset(message){epoch++;clearInterval(poll);poll=null;room=null;approved=false;sharing=false;localConsent=false;busy=false;frameBusy=false;lastCommand=0;lastFrame=0;lastTelemetry=0;selected=null;devices.clear();$('roomCards').replaceChildren();setRemoteFusion(null);status(message);updateUI();}
+function reset(message){epoch++;revision++;transitioning=false;streamEpoch=null;snapshot=null;lastSent=lastViewed=0;transferError='';clearInterval(poll);poll=null;room=null;approved=false;sharing=false;localConsent=false;busy=false;frameBusy=false;lastCommand=0;lastFrame=0;lastTelemetry=0;selected=null;devices.clear();$('roomCards').replaceChildren();setRemoteFusion(null);status(message);updateUI();}
 async function leave(message='Disconnected'){
  const s=room;reset(message);if(s)try{await request('close',{method:'POST',data:{},s});}catch{}
 }
@@ -36,12 +41,22 @@ async function join(){
  busy=true;status('Requesting connection…');try{room=await request('join',{method:'POST',data:{code},s:null});role='accessory';updateUI();status('Request submitted. Wait for host approval.');startPoll();}catch(e){status(e.message);}finally{busy=false;}
 }
 function telemetry(){return instrumentTelemetry({shareLocation:$('roomLocation').checked,controls:$('roomControlConsent').checked&&localConsent});}
-async function share(){
- if(!room||role!=='accessory'||!approved||source==='idle'||sharing)return;
- const e=epoch;try{localConsent=true;await request('start',{method:'POST',data:{}});if(e!==epoch)return;sharing=true;status('Sharing sky-facing observations · disconnect anytime');updateUI();await request('telemetry',{method:'POST',data:telemetry()});}catch(err){localConsent=false;status(err.message);}
+async function share(remote=false){
+ if(!room||role!=='accessory'||!approved||sharing||transitioning||document.hidden)return;
+ if(remote===true&&(source==='idle'||!localConsent))return;
+ const e=epoch,r=++revision;transitioning=true;localConsent=true;transferError='';updateUI();
+ try{
+  if(source==='idle'){status('Requesting camera permission…');await callbacks.startCamera?.();}
+  if(e!==epoch||r!==revision||!localConsent||document.hidden)return;
+  if(source==='idle')throw Error('Camera did not start. Grant camera permission and try again.');
+  const next=await request('start',{method:'POST',data:{}});
+  if(e!==epoch||r!==revision||document.hidden){if(e===epoch)await request('stop',{method:'POST',data:{}}).catch(()=>{});return;}
+  streamEpoch=next.streamEpoch;sharing=true;lastSent=lastViewed=0;lastFrame=0;snapshot=null;transferError='';status('Sharing authorized · waiting for first image');pumpFrame();
+ }catch(err){if(e===epoch&&r===revision){localConsent=false;transferError=err.message;status(err.message);}}
+ finally{if(e===epoch&&r===revision){transitioning=false;updateUI();}}
 }
 async function stopShare(message='Sharing stopped',keepConsent=false){
- sharing=false;if(!keepConsent)localConsent=false;updateUI();status(message);if(room&&approved)try{await request('stop',{method:'POST',data:{}});}catch{}
+ revision++;transitioning=false;sharing=false;streamEpoch=null;snapshot=null;lastSent=lastViewed=0;transferError='';if(!keepConsent)localConsent=false;updateUI();status(message);if(room&&approved)try{await request('stop',{method:'POST',data:{}});}catch{}
 }
 function card(d){
  const el=document.createElement('article');el.className='device-card';const h=document.createElement('div');h.className='device-head';const title=document.createElement('strong');title.textContent='Accessory '+(devices.size+1);const tag=document.createElement('span');tag.className='pill';h.append(title,tag);
@@ -50,7 +65,7 @@ function card(d){
  const choose=document.createElement('button');choose.className='button';choose.textContent='Select camera';choose.onclick=()=>{selected=d.id;updateRemoteControls();setRemoteFusion(devices.get(d.id)?.data?.telemetry??null);};
  const remove=document.createElement('button');remove.className='button danger';remove.textContent='Disconnect';remove.onclick=()=>request('remove',{method:'POST',data:{},device:d.id}).catch(e=>status(e.message));
  actions.append(approve,choose,remove);el.append(h,c,info,actions);$('roomCards').append(el);
- const obj={el,tag,c,info,approve,choose,remove,seq:0,data:d,frame:null,reading:false,image:null};devices.set(d.id,obj);return obj;
+ const obj={el,tag,c,info,approve,choose,remove,seq:0,data:d,frame:null,reading:false,image:null};devices.set(d.id,obj);drawDevice(obj);return obj;
 }
 function drawDevice(o){
  const g=o.c.getContext('2d'),f=o.frame;g.fillStyle='#0a1524';g.fillRect(0,0,640,360);
@@ -62,9 +77,9 @@ function drawDevice(o){
 }
 async function readFrame(id,obj){
  if(obj.reading)return;obj.reading=true;const e=epoch;
- try{const f=await request('frame',{device:id,after:obj.seq,timeout:5000});if(!f||e!==epoch)return;const img=new Image();img.src='data:image/jpeg;base64,'+f.jpeg;await img.decode();if(e!==epoch||!devices.has(id))return;obj.seq=f.sequence;obj.frame=f;obj.image=img;drawDevice(obj);
+ try{const f=await request('frame',{device:id,after:obj.seq,timeout:5000});if(!f||e!==epoch)return;const img=await loadJPEG(f.jpeg);if(e!==epoch||!devices.has(id)||!obj.data.publishing||f.streamEpoch!==obj.data.streamEpoch)return;obj.seq=f.sequence;obj.frame=f;obj.image=img;obj.error='';drawDevice(obj);obj.tag.textContent='RECEIVING';await request('viewed',{method:'POST',device:id,data:{streamEpoch:f.streamEpoch,sequence:f.sequence}});
  if(Date.now()-(obj.lastRecord||0)>10000){obj.lastRecord=Date.now();recordObservation({type:'remote optical',source:f.source,time:new Date(f.received).toISOString(),device:id,points:f.points.map(p=>({id:p[4],x:p[0],y:p[1],held:!!p[2],trail:p[3].map(q=>({x:q[0],y:q[1]}))})),coverage:f.coverage,confidence:f.telemetry?.confidence,matched:f.matched,motion:{speed:f.speed},orientation:f.telemetry?.orientation});}}
- catch(e){if(e.status===401)reset('Room expired or disconnected.');}finally{obj.reading=false;}
+ catch(err){if(e===epoch){if(err.status===401)reset('Room expired or disconnected.');else if(err.status!==409)obj.error='Frame interrupted · retrying';}}finally{obj.reading=false;}
 }
 function updateRemoteControls(){
  const d=devices.get(selected)?.data,tele=d?.telemetry;updateUI();set('selectedAccessory',d?'Selected camera · '+(d.sharing?'Receiving observations':'Not streaming'):'No camera selected');
@@ -78,7 +93,7 @@ async function command(key,value){if(!selected)return;try{await request('command
 async function execute(c){
  if(c.key==='stop'){await stopShare('Host paused remote observations. Local camera stays on until you stop it.',localConsent&&$('roomControlConsent').checked);return true;}
  if(!localConsent||!$('roomControlConsent').checked)return false;
- if(c.key==='start'){if(source==='idle')return false;if(!sharing)await share();return sharing;}
+ if(c.key==='start'){if(source==='idle')return false;if(!sharing)await share(true);return sharing;}
  if(c.key==='zoom'){$('autoZoom').checked=false;return setZoom(c.value);}
  if(c.key==='reset'){callbacks.reset?.();return true;}
  if(c.key==='detection'){$('detectionMode').value=c.value;$('detectionMode').dispatchEvent(new Event('change'));return true;}
@@ -86,23 +101,23 @@ async function execute(c){
  return applyHardware(c.key,c.value);
 }
 async function tick(){
- if(!room||busy)return;busy=true;const e=epoch;
+ if(!room||busy)return;busy=true;const e=epoch,r=revision;
  try{
   const data=await request('state');if(e!==epoch)return;
   if(role==='host'){
    const present=new Set(data.devices.map(d=>d.id));
    for(const [id,obj] of devices)if(!present.has(id)){obj.el.remove();devices.delete(id);if(selected===id)selected=null;}
    for(const d of data.devices){
-    const obj=devices.get(d.id)||card(d);obj.data=d;obj.approve.hidden=d.approved;obj.choose.disabled=!d.approved;obj.tag.textContent=d.age>12000?'INTERRUPTED':d.sharing&&obj.frame?'RECEIVING':d.sharing?'AWAITING FRAME':d.approved?'APPROVED · AWAITING STREAM':'REQUESTED';
+    const obj=devices.get(d.id)||card(d);if(obj.data.streamEpoch!==d.streamEpoch||!d.publishing||!d.sharing){if(obj.frame){obj.frame=null;obj.image=null;drawDevice(obj);}}obj.data=d;obj.approve.hidden=d.approved;obj.choose.disabled=!d.approved;obj.tag.textContent=d.age>12000?'INTERRUPTED':d.sharing&&obj.frame?'RECEIVING':obj.error&&d.publishing?'RETRYING FRAME':d.publishing?'AWAITING FRAME':d.approved?'APPROVED · AWAITING STREAM':'REQUESTED';
     const t=d.telemetry,o=t?.orientation;obj.info.textContent=(d.sharing&&obj.frame?obj.frame.matched+' matches · '+obj.frame.locked+' locked · ':'')+(Number.isFinite(o?.azimuth)?Math.round(o.azimuth)+'° '+direction(o.azimuth)+' · ':'')+(Number.isFinite(o?.elevation)?'Elevation '+Math.round(o.elevation)+'° · ':'')+(Number.isFinite(t?.battery)?'Battery '+t.battery+'% · ':'')+(t?.state||'Awaiting accessory')+(d.sharing?'':' · No current stream');
-    if(d.sharing){readFrame(d.id,obj);}else if(obj.frame){obj.frame=null;obj.image=null;drawDevice(obj);}
+    if(d.publishing){readFrame(d.id,obj);}else if(obj.frame){obj.frame=null;obj.image=null;drawDevice(obj);}
     if(!selected&&d.approved)selected=d.id;
    }
-   status(data.devices.length?'Room active · '+data.devices.filter(d=>d.sharing).length+' streaming / '+data.devices.length+' accessories':'Room active · waiting for accessory');
+   status(data.devices.length?'Room active · '+[...devices.values()].filter(o=>o.data.sharing&&o.frame).length+' receiving / '+data.devices.length+' accessories':'Room active · waiting for accessory');
    updateRemoteControls();setRemoteFusion(devices.get(selected)?.data?.telemetry??{mode:'idle'});if(Date.now()>room.codeExpires)set('roomExpiry','Code expired · renew to add devices.');
   }else{
-   approved=data.approved;if(sharing&&!data.sharing){sharing=false;localConsent=false;status('Stream paused during interruption. Start sharing again locally.');}
-   else status(!approved?'Waiting for host approval':!data.hostOnline?'Host temporarily interrupted':sharing?'Sharing sky view · host connected':'Approved · start camera or simulation, then explicitly share');
+   approved=data.approved;if(r===revision&&!transitioning&&sharing&&!data.sharing){sharing=false;localConsent=false;status('Stream paused during interruption. Start sharing again locally.');}
+   else if(r===revision&&!transitioning){if(sharing)lastViewed=data.viewedAge!==null&&data.viewedAge<8000?data.viewedSeq:0;status(!approved?'Waiting for host approval':!data.hostOnline?'Host temporarily interrupted':sharing?(lastViewed?'Host receiving camera images':'Sharing authorized · awaiting host image confirmation'):'Approved · press Start camera & share (or share your active camera)');}
    if(approved&&Date.now()-lastTelemetry>3000){lastTelemetry=Date.now();await request('telemetry',{method:'POST',data:telemetry()});}
    if(!commandBusy&&approved){const c=data.commands?.find(c=>c.id>lastCommand);if(c){commandBusy=true;let ok=false;try{if(Date.now()-c.at<30000)ok=await execute(c);}catch{}lastCommand=c.id;commandBusy=false;await request('ack',{method:'POST',data:{id:c.id,ok,message:ok?c.key+' applied':c.key+' unavailable, stale or not permitted'}});}}
   }
@@ -110,17 +125,33 @@ async function tick(){
  }catch(err){if(e===epoch){if(err.status===401)reset('Room expired or disconnected. Rejoin using a new code.');else {status('Connection interrupted · retrying automatically');if(role==='host')for(const obj of devices.values()){obj.tag.textContent='INTERRUPTED';obj.frame=null;obj.image=null;drawDevice(obj);}}}}
  finally{if(e===epoch)busy=false;}
 }
+// Save a paired image/overlay snapshot when the tracker runs. An independent
+// pump sends fresh camera images even if segmentation fails or tracking stalls.
 export function attachRoomFrame(canvas,result,mode){
+ if(!sharing||document.hidden||Date.now()-snapshotAt<450)return;
+ try{sx.drawImage(canvas,0,0,480,270);snapshot=observationFields(result);snapshotAt=Date.now();}catch{snapshot=null;}
+}
+async function pumpFrame(){
  if(!room||role!=='accessory'||!sharing||frameBusy||document.hidden||Date.now()-lastFrame<500)return;
- frameBusy=true;lastFrame=Date.now();const e=epoch;fx.drawImage(canvas,0,0,480,270);
- const payload={jpeg:frameCanvas.toDataURL('image/jpeg',.65).split(',')[1],points:result.points.map(p=>[p.x,p.y,p.held?1:0,(p.trail||[]).slice(-8).filter(q=>result.mask[q.y*320+q.x]).map(q=>[q.x,q.y]),p.id]),regions:result.regions.map(r=>[r.x,r.y,r.w,r.h,r.appearance]),source:mode==='demo'?'simulation':'camera',matched:result.matched,locked:result.lockedCount,held:result.heldCount,coverage:result.coverage,speed:result.motion?.speed,agreement:result.motion?result.motion.agreement*100:null,telemetry:telemetry()};
- request('frame',{method:'POST',data:payload}).catch(err=>{if(e===epoch){if(err.status===401)reset('Room expired or disconnected.');else if(err.status===409){sharing=false;localConsent=false;updateUI();status('Sharing paused; restart locally.');}else if(err.status!==429)status('Frame upload interrupted · retrying');}}).finally(()=>{if(e===epoch)frameBusy=false;});
+ frameBusy=true;lastFrame=Date.now();const e=epoch,r=revision;
+ try{
+  let fields;
+  if(snapshot&&Date.now()-snapshotAt<1500){fx.drawImage(snapshotCanvas,0,0,480,270);fields=snapshot;}
+  else if(source==='camera'){
+   const v=$('video');if(v.readyState<2||!v.srcObject||!v.videoWidth)throw Error('Waiting for camera image');
+   const scale=Math.min(v.videoWidth/480,v.videoHeight/270),w=480*scale,h=270*scale;fx.drawImage(v,(v.videoWidth-w)/2,(v.videoHeight-h)/2,w,h,0,0,480,270);fields=observationFields(null);
+  }else throw Error('Waiting for observation image');
+  const payload={...fields,jpeg:encodeJPEG(frameCanvas),streamEpoch,source:source==='demo'?'simulation':'camera',telemetry:telemetry()};
+  const sent=await request('frame',{method:'POST',data:payload,timeout:6500});
+  if(e===epoch&&r===revision){lastSent=sent.sequence;transferError='';}
+ }catch(err){if(e===epoch&&r===revision){if(err.status===401)reset('Room expired or disconnected.');else if(err.status===409){sharing=false;localConsent=false;transferError='Sharing paused; restart locally.';}else if(err.status!==429)transferError=(err.message||'Frame upload interrupted')+' · retrying';}}
+ finally{if(e===epoch){frameBusy=false;updateUI();}}
 }
 export function setRoomSource(next){source=next;if(next==='idle'&&(sharing||localConsent))stopShare('Camera stopped · sharing ended');updateUI();}
 export function setRoomRole(next){if(room&&room.role!==next){leave('Mode changed · room closed');}role=next;active=true;updateUI();if(!room)status(next==='host'?'Create a private room to connect up to three cameras.':'Enter a host room code, or scan the host QR.');}
 export function deactivateRooms(){if(room)leave('Observation mode changed · disconnected');active=false;}
 export function setupRooms(opts){
- callbacks=opts;$('roomCreate').onclick=create;$('roomJoin').onclick=join;$('roomLeave').onclick=()=>leave();$('roomShare').onclick=share;$('roomStopShare').onclick=()=>stopShare();
+ callbacks=opts;setInterval(pumpFrame,600);$('roomCreate').onclick=create;$('roomJoin').onclick=join;$('roomLeave').onclick=()=>leave();$('roomShare').onclick=share;$('roomStopShare').onclick=()=>stopShare();
  $('roomRenew').onclick=async()=>{try{Object.assign(room,await request('renew',{method:'POST',data:{}}));renderCode();}catch(e){status(e.message);}};
  $('roomCopy').onclick=async()=>{try{await navigator.clipboard.writeText(room.code);status('Code copied');}catch{status('Select and copy the code manually');}};
  for(const id of ['hostPoints','hostTrails','hostRegions','hostBrightness'])$(id).oninput=()=>{for(const obj of devices.values())drawDevice(obj);};

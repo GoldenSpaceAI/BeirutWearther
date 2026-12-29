@@ -39,3 +39,17 @@ test('different cloud scene can fall back to ordinary blue sky tracking without 
  const blue=image(()=>[45,116,188]),r2=t.update(blue,1400);
  assert.equal(r2.points.length,0);assert.equal(r2.mask.some(Boolean),false);assert.equal(r2.generation,r.generation);
 });
+test('faint overcast survives exposure fluctuations and recovers original IDs after temporary total signal loss',()=>{
+ const t=new SkyTracker(w,h),base=layered(),first=t.update(base,1000),ids=new Set(first.points.map(p=>p.id));
+ for(const [i,gain] of [.96,.85,.82,.98,1].entries()){
+  const a=Uint8ClampedArray.from(base,(v,k)=>k%4===3?v:v*gain),r=t.update(a,1500+i*500);
+  assert.ok(r.points.filter(p=>ids.has(p.id)).length>200);assert.equal(r.generation,first.generation);
+ }
+ const black=image(()=>[0,0,0]),lost=t.update(black,5000);assert.equal(lost.points.length,0);
+ // Clock jumps represent a 90-second interruption, not actual hardware footage.
+ const recovered=t.update(base,95000);assert.ok(recovered.points.filter(p=>ids.has(p.id)).length>200);assert.equal(recovered.generation,first.generation);
+});
+test('very faint coherent cloud-sheet texture is resolved without seeding blue sky',()=>{
+ const faint=image((x,y)=>{const v=174+2.7*Math.sin(x*.11+y*.09)+3.6*Math.cos(y*.18-x*.035)+2.4*Math.sin(x*.22-y*.17);return [v-8,v+2,v+14];});
+ const r=new SkyTracker(w,h).update(faint,1000);assert.ok(r.coverage>60);assert.ok(r.points.length>20);assert.ok(r.points.every(p=>r.mask[p.y*w+p.x]));
+});

@@ -15,7 +15,7 @@ const server=http.createServer(async(req,res)=>{
   res.setHeader('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://tile.openstreetmap.org; connect-src 'self' https://api.open-meteo.com https://air-quality-api.open-meteo.com https://geocoding-api.open-meteo.com; media-src 'self' blob:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'");
   const u=new URL(req.url,'http://localhost');
   if(await pairing(req,res,u)||await rooms(req,res,u)||await satellite(req,res,u))return;
-  if(req.method!=='GET'&&req.method!=='HEAD'){res.writeHead(405);return res.end();} if(u.pathname==='/health'||u.pathname==='/healthz'){res.setHeader('Content-Type','application/json');return res.end(JSON.stringify({ok:true,version:'2.1.1',name:'Sky Intelligence'}))}
+  if(req.method!=='GET'&&req.method!=='HEAD'){res.writeHead(405);return res.end();} if(u.pathname==='/health'||u.pathname==='/healthz'){res.setHeader('Content-Type','application/json');return res.end(JSON.stringify({ok:true,version:'2.1.2',name:'Sky Intelligence'}))}
   try{
     const rel=u.pathname==='/'?'index.html':decodeURIComponent(u.pathname.slice(1)); const p=path.resolve(root,rel);
     if(!p.startsWith(path.resolve(root)+path.sep))throw Error('invalid path');
