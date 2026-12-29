@@ -1,3 +1,4 @@
+import {detectOvercast,cloudTexture} from './overcast.js';
 export const MAX_POINTS=400;
 const clamp=(x,a,b)=>Math.max(a,Math.min(b,x));
 export function median(a){if(!a.length)return null;const b=[...a].sort((x,y)=>x-y),i=b.length>>1;return b.length%2?b[i]:(b[i-1]+b[i])/2;}
@@ -23,6 +24,7 @@ export function analyzeFrame(image,w,h,mode='strict'){
     const coolOrNeutral=r<=gg+12&&r<=b+15&&b-r<=Math.max(11,b*.065);
     if(!skyBlue&&(faint||neutral&&coolOrNeutral)&&l>(mode==='night'?nightThreshold:mode==='overcast'?62:92)){candidate[i]=1;neutralCount++;}
   }
+  if(mode==='strict'||mode==='overcast'){const sheet=detectOvercast(image,g,w,h);if(sheet)return {...sheet,mode,reason:mode==='strict'?sheet.reason:'Overcast sky · cloud-sheet tracking'};}
   const blueFraction=blueCount/g.length,lit=usable/g.length,neutralFraction=neutralCount/g.length;
   const overcast=mode==='overcast'&&neutralFraction>=.45&&lit>.65;
   const night=mode==='night'&&nightValid&&neutralFraction>=.012;const valid=mode==='night'?night:(lit>.60&&(blueFraction>=.035||overcast));
@@ -94,6 +96,11 @@ export function stabilizeMask(frame,history,w,h){
       next[i]=frame.mask[i]?12:Math.max(0,(history?.[i]||0)-1);
       if(next[i]){stable[i]=1;cover++;bright+=frame.gray[i];}
     }
+    if(frame.overcastAuto){
+      const stride=w+1,integral=new Uint32Array((w+1)*(h+1));
+      for(let y=0;y<h;y++){let row=0;for(let x=0;x<w;x++){row+=stable[y*w+x];integral[(y+1)*stride+x+1]=integral[y*stride+x+1]+row;}}
+      for(let y=5;y<h-5;y++)for(let x=5;x<w-5;x++){const sum=integral[(y+6)*stride+x+6]-integral[(y-5)*stride+x+6]-integral[(y+6)*stride+x-5]+integral[(y-5)*stride+x-5];if(sum===121)core[y*w+x]=1;}
+    }else
     for(let y=2;y<h-2;y++)for(let x=2;x<w-2;x++){
       const i=y*w+x;if(!stable[i])continue;let support=0,blueHits=0;
       for(let j=-1;j<=1;j++)for(let k=-1;k<=1;k++){const a=i+j*w+k;support+=stable[a];blueHits+=frame.blue[a];}
@@ -136,6 +143,11 @@ function seeds(frame,w,h,points,limit){
     if(best)candidates.push({score,p:best});
   }
   candidates.sort((a,b)=>b.score-a.score);
+  if(frame.overcastAuto){
+    const tiles=new Map(),tile=Math.max(16,Math.floor(Math.min(w,h)/7));
+    for(const c of candidates){const id=Math.floor(c.p.x/tile)+':'+Math.floor(c.p.y/tile),rank=tiles.get(id)||0;c.rank=rank;tiles.set(id,rank+1);}
+    candidates.sort((a,b)=>a.rank-b.rank||b.score-a.score);
+  }
   for(const {p} of candidates){if(result.length>=limit)break;if(!result.some(q=>(q.x-p.x)**2+(q.y-p.y)**2<7))result.push(p);}
   return result;
 }
@@ -196,7 +208,7 @@ export class SkyTracker{
   update(rgba,time,geometry=null,originalRGBA=null){
     const w=this.w,h=this.h,raw=analyzeFrame(originalRGBA||rgba,w,h,this.mode);
     // Segment original color, not amplified/contrast-shifted pixels; match features on enhanced intensity.
-    if(originalRGBA){for(let i=0;i<raw.gray.length;i++)raw.gray[i]=.299*rgba[i*4]+.587*rgba[i*4+1]+.114*rgba[i*4+2];}
+    if(raw.overcastAuto){raw.gray=cloudTexture(raw.gray,raw.mask,w,h);}else if(originalRGBA){for(let i=0;i<raw.gray.length;i++)raw.gray[i]=.299*rgba[i*4]+.587*rgba[i*4+1]+.114*rgba[i*4+2];}
     if(this.mode==='night'){this.nightFrames=raw.validSky&&!geometry?.suppressMotion?this.nightFrames+1:0;if(this.nightFrames<2){raw.validSky=false;raw.mask.fill(0);raw.candidate.fill(0);raw.reason='Night cloud signal stabilizing';}}
     const frame=stabilizeMask(raw,this.maskHistory,w,h);this.maskHistory=frame.history;
     let vectors=[];const dt=(time-this.time)/1000,used=new Set();
